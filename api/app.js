@@ -108,7 +108,16 @@ app.get('/api-docs', (req, res) => {
 // ============================================================
 // ⭐ MIDDLEWARE SIRASI (kritik!)
 // ============================================================
-app.use(cors());
+const allowedFrontendOrigins = new Set(
+  String(process.env.FRONTEND_ORIGINS || process.env.FRONTEND_ORIGIN || '')
+    .split(',')
+    .map((origin) => origin.trim())
+    .filter(Boolean)
+);
+app.use(cors({
+  origin: (origin, cb) => cb(null, !origin || allowedFrontendOrigins.has(origin)),
+  credentials: true,
+}));
 app.use(express.json({ limit: '10mb' }));
 
 // Request logger — TEK kayıt.
@@ -286,32 +295,47 @@ const deps = {
 // ============================================================
 // ROUTES
 // ============================================================
-app.use('/auth', authRoutes);
-app.use('/', cardsRoutes(deps));
-app.use('/', checkRoutes(deps));
-app.use('/', paymentRoutes(deps));
-app.use('/', importRoutes(deps));
-app.use('/', processorDumpRoutes());
-app.use('/', binRoutes(deps));
-app.use('/', subscriptionsRoutes(deps));
-app.use('/', favoritesRoutes(deps));
-app.use('/', adminRoutes(deps));
-app.use('/', bankAccountsRoutes(deps));
-app.use('/', processorsRoutes(deps));
-app.use('/', loadCardsRoutes(deps));
-app.use('/', loadsRoutes(deps));
-app.use('/', collectionsRoutes(deps));
-app.use('/', statsRoutes(deps));
-app.use('/', intelRoutes(deps));
-app.use('/', graphRoutes(deps));
-app.use('/', chargeRoutes(deps));
-app.use('/', processorRoutingRoutes(deps));
-app.use('/', posRoutes(deps));
-app.use('/', ledgerRoutes);
-app.use('/', provisionsRoutes(deps));
-app.use('/', messagesRoutes);
-app.use('/', cardImageRoutes({ cardChecker, dbService: DbService })); // ⭐ YENİ
+// ============================================================
+// ROUTES — auto-detect factory vs Router
+// ============================================================
+function mount(path, mod, name) {
+  if (typeof mod !== 'function') {
+    throw new Error(`[ROUTES] "${name}" fonksiyon değil (typeof=${typeof mod})`);
+  }
+  const isRouter = !!(mod.stack && mod.handle);
+  const mw = isRouter ? mod : (mod.length > 0 ? mod(deps) : mod());
+  if (typeof mw !== 'function') {
+    throw new Error(`[ROUTES] "${name}" router döndürmedi (typeof=${typeof mw})`);
+  }
+  app.use(path, mw);
+  console.log(`[ROUTES] ✅ ${name.padEnd(20)} → ${path} (${isRouter ? 'router' : 'factory'})`);
+}
 
+mount('/auth', authRoutes,             'auth');
+mount('/',     cardsRoutes,            'cards');
+mount('/',     checkRoutes,            'check');
+mount('/',     paymentRoutes,          'payments');
+mount('/',     importRoutes,           'import');
+mount('/',     processorDumpRoutes,    'processorDump');
+mount('/',     binRoutes,              'bin');
+mount('/',     subscriptionsRoutes,    'subscriptions');
+mount('/',     favoritesRoutes,        'favorites');
+mount('/admin', adminRoutes,           'admin');
+mount('/',     bankAccountsRoutes,     'bankAccounts');
+mount('/',     processorsRoutes,       'processors');
+mount('/',     loadCardsRoutes,        'loadCards');
+mount('/',     loadsRoutes,            'loads');
+mount('/',     collectionsRoutes,      'collections');
+mount('/',     statsRoutes,            'stats');
+mount('/',     intelRoutes,            'intel');
+mount('/',     graphRoutes,            'graph');
+mount('/',     chargeRoutes,           'charge');
+mount('/',     processorRoutingRoutes, 'processorRouting');
+mount('/',     posRoutes,              'pos');
+mount('/',     ledgerRoutes,           'ledger');
+mount('/',     provisionsRoutes,       'provisions');
+mount('/',     messagesRoutes,         'messages');
+mount('/',     cardImageRoutes,        'cardImage');
 // ============================================================
 // HEALTH
 // ============================================================

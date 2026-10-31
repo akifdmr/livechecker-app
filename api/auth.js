@@ -19,13 +19,28 @@ function cookieValue(req, name) {
   return entry ? decodeURIComponent(entry.slice(name.length + 1)) : '';
 }
 
-function setSessionCookies(res, sessionToken, _csrfToken, maxAge) {
-  const secure = process.env.NODE_ENV === 'production' || process.env.APP_ENV === 'production' ? '; Secure' : '';
+function useSecureCookie(req) {
+  // Permit plain HTTP only for loopback development origins. Production remains
+  // Secure even if a reverse proxy hides the browser-facing HTTPS scheme.
+  const origin = req?.headers?.origin;
+  if (origin) {
+    try {
+      const parsed = new URL(origin);
+      const loopback = ['localhost', '127.0.0.1', '[::1]'].includes(parsed.hostname);
+      if (parsed.protocol === 'http:' && loopback) return false;
+      if (parsed.protocol === 'https:') return true;
+    } catch (_) {}
+  }
+  return Boolean(req?.secure) || process.env.NODE_ENV === 'production' || process.env.APP_ENV === 'production';
+}
+
+function setSessionCookies(res, sessionToken, _csrfToken, maxAge, req) {
+  const secure = useSecureCookie(req) ? '; Secure' : '';
   res.setHeader('Set-Cookie', `${SESSION_COOKIE}=${encodeURIComponent(sessionToken)}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${Math.floor(maxAge / 1000)}${secure}`);
 }
 
-function clearSessionCookies(res) {
-  const secure = process.env.NODE_ENV === 'production' || process.env.APP_ENV === 'production' ? '; Secure' : '';
+function clearSessionCookies(res, req) {
+  const secure = useSecureCookie(req) ? '; Secure' : '';
   res.setHeader('Set-Cookie', `${SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0${secure}`);
 }
 
@@ -104,7 +119,12 @@ async function authMiddleware(req, res, next) {
         const unsafe = !['GET', 'HEAD', 'OPTIONS'].includes(req.method);
         if (unsafe) {
           const origin = req.headers.origin;
-          const host = req.headers.host;
+          // A dev/reverse proxy may rewrite Host to the API target. Compare
+          // Origin against the browser-facing host supplied by that proxy.
+          const forwardedHost = String(req.headers['x-forwarded-host'] || '')
+            .split(',')[0]
+            .trim();
+          const host = forwardedHost || req.headers.host;
           let originMatches = false;
           if (origin) {
             try { originMatches = new URL(origin).host === host; } catch { originMatches = false; }

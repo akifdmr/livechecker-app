@@ -3,12 +3,13 @@
 // ============================================================
 const express      = require('express');
 const router       = express.Router();
+const { authMiddleware } = require('../auth');
 const requireAdmin = require('../middleware/requireAdmin');
 const adminService = require('../services/AdminService');
 const dbService    = require('../services/DbService');
 
 // ⭐ Tüm /admin/* rotaları için tek satırda kapı bekçisi
-router.use(requireAdmin);
+router.use(authMiddleware, requireAdmin);
 
 // ============================================================
 // Helper: userId query parametresini parse et
