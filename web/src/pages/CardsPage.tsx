@@ -1,5 +1,7 @@
 // ============================================================
 // CARDS PAGE — kart listesi + bulk recheck + charge + image gen
+// Güvenli sürüm: tüm .map() çağrıları undefined'a karşı korumalı,
+// tüm API yanıtları normalize edilir.
 // ============================================================
 import { useEffect, useRef, useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
@@ -18,6 +20,37 @@ import StatCard from '../components/StatCard';
 // ============================================================
 const PAGE_SIZE = 50;
 const BULK_CONCURRENCY = 3;
+
+// ============================================================
+// NORMALIZER YARDIMCILARI
+// ============================================================
+function asArray<T = any>(v: any): T[] {
+  if (Array.isArray(v)) return v as T[];
+  if (v && Array.isArray(v.items)) return v.items as T[];
+  if (v && Array.isArray(v.data)) return v.data as T[];
+  return [];
+}
+
+function asStringArray(v: any): string[] {
+  return asArray(v).map((x) => String(x)).filter(Boolean);
+}
+
+function normalizeFilterOptions(raw: any) {
+  const src = raw?.options ?? raw ?? {};
+  return {
+    countries: asStringArray(src.countries),
+    banks: asStringArray(src.banks),
+    statuses: asStringArray(src.statuses),
+    cardTypes: asStringArray(src.cardTypes),
+  };
+}
+
+const EMPTY_FILTER_OPTIONS = {
+  countries: [] as string[],
+  banks: [] as string[],
+  statuses: [] as string[],
+  cardTypes: [] as string[],
+};
 
 // ============================================================
 // COMPONENT + STATE
@@ -43,12 +76,7 @@ export default function CardsPage() {
   const [cardNumberError, setCardNumberError] = useState('');
 
   const [favorites, setFavorites] = useState<FavList[]>([]);
-  const [filterOptions, setFilterOptions] = useState({
-    countries: [] as string[],
-    banks: [] as string[],
-    statuses: [] as string[],
-    cardTypes: [] as string[],
-  });
+  const [filterOptions, setFilterOptions] = useState(EMPTY_FILTER_OPTIONS);
   const [enrolledCardIds, setEnrolledCardIds] = useState<Set<number>>(new Set());
   const [selectedFavList, setSelectedFavList] = useState<number | ''>('');
 
@@ -62,7 +90,6 @@ export default function CardsPage() {
   const [detailLoadError, setDetailLoadError] = useState('');
   const [chargeCard, setChargeCard] = useState<Card | null>(null);
 
-  // ⭐ Image modalleri
   const [imageCard, setImageCard] = useState<Card | null>(null);
   const [showImageArchive, setShowImageArchive] = useState(false);
 
@@ -92,7 +119,7 @@ export default function CardsPage() {
   const selectedCount = selectedIds.size;
 
   // ============================================================
-  // useEffect — indeterminate checkbox
+  // EFFECT — indeterminate checkbox
   // ============================================================
   useEffect(() => {
     if (selectAllRef.current) {
@@ -125,7 +152,7 @@ export default function CardsPage() {
   // ============================================================
   function updateCardInList(cardId: number, patch: Partial<Card>) {
     setCards((prev) =>
-      prev.map((c) => (c.id === cardId ? { ...c, ...patch } : c))
+      (prev || []).map((c) => (c.id === cardId ? { ...c, ...patch } : c))
     );
     setCurrentCard((prev) =>
       prev && prev.id === cardId ? { ...prev, ...patch } : prev
@@ -133,19 +160,19 @@ export default function CardsPage() {
   }
 
   function applyRecheckToLocalCard(card: Card, data: any) {
-    const isLive = data.status === 'LIVE';
-    const isDead = data.status === 'DEAD';
+    const isLive = data?.status === 'LIVE';
+    const isDead = data?.status === 'DEAD';
     const now = new Date().toISOString();
 
     updateCardInList(card.id, {
-      status: data.status || card.status,
-      last_provider: data.provider || card.last_provider,
+      status: data?.status || card.status,
+      last_provider: data?.provider || card.last_provider,
       last_checked_at: now,
       check_count: (card.check_count || 0) + 1,
-      dead_reason: isDead ? data.reason : null,
-      dead_reason_short: isDead ? data.reasonShort : null,
-      dead_reason_long: isDead ? data.reasonLong : null,
-      dead_message: isDead ? data.reasonLong : null,
+      dead_reason: isDead ? data?.reason : null,
+      dead_reason_short: isDead ? data?.reasonShort : null,
+      dead_reason_long: isDead ? data?.reasonLong : null,
+      dead_message: isDead ? data?.reasonLong : null,
       dead_at: isDead ? now : null,
       total_declined_count: isDead
         ? (card.total_declined_count || 0) + 1
@@ -162,22 +189,27 @@ export default function CardsPage() {
     if (!filterOptionsRequestRef.current) {
       filterOptionsRequestRef.current = cardsApi
         .filterOptions()
-        .then(setFilterOptions)
-        .catch((e) => console.error('[CARDS] Filtre seçenekleri yüklenemedi:', e));
+        .then((raw) => setFilterOptions(normalizeFilterOptions(raw)))
+        .catch((e) => {
+          console.error('[CARDS] Filtre seçenekleri yüklenemedi:', e);
+          setFilterOptions(EMPTY_FILTER_OPTIONS);
+        }) as Promise<void>;
     }
     loadFavorites();
     loadEnrollments();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   useEffect(() => {
     function onCardsUpdated(e: Event) {
-      const detail = (e as CustomEvent).detail;
+      const detail = (e as CustomEvent).detail || {};
       console.log('[CARDS] Auto-refresh:', detail.source, '→', detail.saved);
       loadCards();
       loadFavorites();
     }
     window.addEventListener('cards-updated', onCardsUpdated);
     return () => window.removeEventListener('cards-updated', onCardsUpdated);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   useEffect(() => {
@@ -212,28 +244,40 @@ export default function CardsPage() {
   // ============================================================
   async function loadEnrollments() {
     try {
-      const data = await posApi.enrollments();
+      const data: any = await posApi.enrollments();
+      const list = asArray<any>(data?.enrollments ?? data);
       setEnrolledCardIds(
         new Set(
-          (data.enrollments || [])
-            .filter((e: any) => e.live_card_id)
+          list
+            .filter((e: any) => e?.live_card_id != null)
             .map((e: any) => Number(e.live_card_id))
+            .filter((n) => Number.isFinite(n))
         )
       );
-    } catch {
+    } catch (e) {
+      console.error('[CARDS] Enrollment yüklenemedi:', e);
       setEnrolledCardIds(new Set());
     }
   }
 
   async function loadFavorites() {
     try {
-      const raw = await favoritesApi.list();
+      const raw: any = await favoritesApi.list();
+      const list = Array.isArray(raw)
+        ? raw
+        : asArray<any>(raw?.favorites ?? raw?.lists);
+
       const enriched: FavList[] = await Promise.all(
-        raw.map(async (l) => {
+        list.map(async (l: any) => {
           try {
-            const stats = await favoritesApi.matchingCards(l.id);
-            const count = (stats.stats || []).reduce(
-              (s: number, x: { count: number }) => s + x.count,
+            const stats: any = await favoritesApi.matchingCards(l.id);
+            const rows = Array.isArray(stats?.stats)
+              ? stats.stats
+              : Array.isArray(stats)
+                ? stats
+                : [];
+            const count = rows.reduce(
+              (s: number, x: any) => s + (Number(x?.count) || 0),
               0
             );
             return { ...l, cardCount: count };
@@ -244,7 +288,8 @@ export default function CardsPage() {
       );
       setFavorites(enriched);
     } catch (e) {
-      console.error(e);
+      console.error('[CARDS] Favoriler yüklenemedi:', e);
+      setFavorites([]);
     }
   }
 
@@ -270,13 +315,21 @@ export default function CardsPage() {
     setLoading(true);
     const request = (async () => {
       try {
-        const data = await cardsApi.list(params);
+        const data: any = await cardsApi.list(params);
         if (requestId === latestCardsRequestRef.current) {
-          setTotal(data.total || 0);
-          setCards(data.cards || []);
+          const list: Card[] = Array.isArray(data)
+            ? data
+            : asArray<Card>(data?.cards ?? data?.items);
+          const totalNum = Number(data?.total);
+          setTotal(Number.isFinite(totalNum) ? totalNum : list.length);
+          setCards(list);
         }
       } catch (e) {
-        console.error(e);
+        console.error('[CARDS] Kart listesi yüklenemedi:', e);
+        if (requestId === latestCardsRequestRef.current) {
+          setCards([]);
+          setTotal(0);
+        }
       } finally {
         cardsRequestsRef.current.delete(requestKey);
         if (requestId === latestCardsRequestRef.current) setLoading(false);
@@ -300,7 +353,7 @@ export default function CardsPage() {
 
   function toggleSelectAll() {
     if (allOnPageSelected) setSelectedIds(new Set());
-    else setSelectedIds(new Set(cards.map((c) => c.id)));
+    else setSelectedIds(new Set((cards || []).map((c) => c.id)));
   }
 
   function clearSelection() {
@@ -400,39 +453,39 @@ export default function CardsPage() {
 
     setRecheckLoadingId(card.id);
     try {
-      const data = await cardsApi.recheck(card.id);
+      const data: any = await cardsApi.recheck(card.id);
 
-      if (data.reason === 'recheck_cooldown') {
-        alert(`⏱ Cooldown: ${data.reasonLong || 'Bu kart için son 1 saat içinde check yapılmış.'}`);
+      if (data?.reason === 'recheck_cooldown') {
+        alert(`⏱ Cooldown: ${data?.reasonLong || 'Bu kart için son 1 saat içinde check yapılmış.'}`);
         return;
       }
 
       applyRecheckToLocalCard(card, data);
 
       const statusIcon =
-        data.status === 'LIVE' ? '✅'
-        : data.status === 'DEAD' ? '❌'
-        : data.status === 'ERROR' ? '⚠️' : 'ℹ️';
+        data?.status === 'LIVE' ? '✅'
+        : data?.status === 'DEAD' ? '❌'
+        : data?.status === 'ERROR' ? '⚠️' : 'ℹ️';
 
-      let msg = `${statusIcon} ${data.status}\n`;
-      msg += `Sebep: ${data.reasonShort || data.reason || '-'}\n`;
-      if (data.reasonLong) msg += `Açıklama: ${data.reasonLong}\n`;
-      msg += `Provider: ${data.provider || '-'}`;
-      if (data.merchantId) msg += ` (merchant: ${data.merchantId})`;
-      if (data.providerCode) msg += ` (kod: ${data.providerCode})`;
-      if (data.bin) {
+      let msg = `${statusIcon} ${data?.status || '-'}\n`;
+      msg += `Sebep: ${data?.reasonShort || data?.reason || '-'}\n`;
+      if (data?.reasonLong) msg += `Açıklama: ${data.reasonLong}\n`;
+      msg += `Provider: ${data?.provider || '-'}`;
+      if (data?.merchantId) msg += ` (merchant: ${data.merchantId})`;
+      if (data?.providerCode) msg += ` (kod: ${data.providerCode})`;
+      if (data?.bin) {
         const binInfo = [
           data.bin.bin, data.bin.brand, data.bin.type,
           data.bin.issuer, data.bin.country,
         ].filter(Boolean).join(' / ');
         if (binInfo) msg += `\nBIN: ${binInfo}`;
       }
-      msg += `\nSüre: ${data.duration || 0}ms`;
+      msg += `\nSüre: ${data?.duration || 0}ms`;
       alert(msg);
 
       loadCards();
     } catch (e: any) {
-      alert('Hata: ' + e.message);
+      alert('Hata: ' + (e?.message || 'bilinmeyen'));
     } finally {
       setRecheckLoadingId(null);
     }
@@ -444,7 +497,7 @@ export default function CardsPage() {
   async function runBulkRecheck(scope: Card[], label: string) {
     if (bulkRecheck?.running) return;
 
-    if (scope.length === 0) {
+    if (!Array.isArray(scope) || scope.length === 0) {
       alert('Yeniden check edilecek kart yok');
       return;
     }
@@ -483,14 +536,14 @@ export default function CardsPage() {
         if (!card) break;
 
         try {
-          const data = await cardsApi.recheck(card.id, { bulkMode: true });
+          const data: any = await cardsApi.recheck(card.id, { bulkMode: true });
 
-          if (data.reason === 'recheck_cooldown') {
+          if (data?.reason === 'recheck_cooldown') {
             local.cooldown++;
-          } else if (data.status === 'LIVE') {
+          } else if (data?.status === 'LIVE') {
             local.live++;
             applyRecheckToLocalCard(card, data);
-          } else if (data.status === 'DEAD') {
+          } else if (data?.status === 'DEAD') {
             local.dead++;
             applyRecheckToLocalCard(card, data);
           } else {
@@ -544,12 +597,12 @@ export default function CardsPage() {
   }
 
   async function handleRecheckSelected() {
-    const scope = cards.filter((c) => selectedIds.has(c.id));
+    const scope = (cards || []).filter((c) => selectedIds.has(c.id));
     await runBulkRecheck(scope, `Seçili (${scope.length})`);
   }
 
   async function handleRecheckAll() {
-    await runBulkRecheck([...cards], `Bu sayfa (${cards.length})`);
+    await runBulkRecheck([...(cards || [])], `Bu sayfa (${cards.length})`);
   }
 
   // ============================================================
@@ -579,12 +632,12 @@ export default function CardsPage() {
 
     setBalanceLoadingId(card.id);
     try {
-      const data = await cardsApi.balanceCheckById(card.id, amount, {
+      const data: any = await cardsApi.balanceCheckById(card.id, amount, {
         operation: isLive ? 'live_check' : 'preauth',
         refundAmount: refund,
       });
 
-      if (data.success) {
+      if (data?.success) {
         updateCardInList(card.id, {
           status: 'LIVE',
           last_provider: data.provider || card.last_provider,
@@ -595,9 +648,7 @@ export default function CardsPage() {
           dead_message: null,
           dead_at: null,
         });
-      }
 
-      if (data.success) {
         const head = isLive ? '✅ LIVE' : '✅ APPROVED (preauth)';
         let msg = `${head}\nProvider: ${data.provider || '-'}`;
         if (data.merchantId) msg += ` (${data.merchantId})`;
@@ -610,12 +661,12 @@ export default function CardsPage() {
         alert(msg);
       } else {
         alert(
-          `❌ ${data.reasonShort || data.reason || data.error?.message || 'Bilinmeyen'}`
+          `❌ ${data?.reasonShort || data?.reason || data?.error?.message || 'Bilinmeyen'}`
         );
       }
       loadCards();
     } catch (e: any) {
-      alert('Hata: ' + e.message);
+      alert('Hata: ' + (e?.message || 'bilinmeyen'));
     } finally {
       setBalanceLoadingId(null);
     }
@@ -628,12 +679,16 @@ export default function CardsPage() {
     ? Math.round((bulkRecheck.done / Math.max(1, bulkRecheck.total)) * 100)
     : 0;
 
+  const safeCards = Array.isArray(cards) ? cards : [];
+  const safeFavorites = Array.isArray(favorites) ? favorites : [];
+  const safeFilterOptions = filterOptions || EMPTY_FILTER_OPTIONS;
+
   return (
     <div>
       {/* STATS */}
       <div className="grid grid-cols-1 gap-3 mb-4 sm:grid-cols-3">
         <StatCard label="Toplam" value={total} />
-        <StatCard label="Bu Sayfa" value={cards.length} />
+        <StatCard label="Bu Sayfa" value={safeCards.length} />
         <StatCard
           label="Sayfa"
           value={`${totalPages > 0 ? page + 1 : 0} / ${totalPages}`}
@@ -712,7 +767,7 @@ export default function CardsPage() {
           title="Banka"
         >
           <option value="">Tüm bankalar</option>
-          {filterOptions.banks.map((bank) => (
+          {(safeFilterOptions.banks || []).map((bank) => (
             <option key={bank} value={bank}>{bank}</option>
           ))}
         </select>
@@ -723,7 +778,7 @@ export default function CardsPage() {
           className="px-3 py-2 text-xs border rounded-md outline-none bg-bg-card border-border focus:border-accent"
         >
           <option value="">Tüm ülkeler</option>
-          {filterOptions.countries.map((country) => (
+          {(safeFilterOptions.countries || []).map((country) => (
             <option key={country} value={country}>{country}</option>
           ))}
         </select>
@@ -735,7 +790,7 @@ export default function CardsPage() {
           title="Kart Tipi"
         >
           <option value="">Tüm tipler</option>
-          {filterOptions.cardTypes.map((type) => (
+          {(safeFilterOptions.cardTypes || []).map((type) => (
             <option key={type} value={type}>
               {type === 'DEBIT' ? '🔵 Debit' : type === 'CREDIT' ? '🟢 Credit' : '🟡 Prepaid'}
             </option>
@@ -748,7 +803,7 @@ export default function CardsPage() {
           className="px-3 py-2 text-xs border rounded-md outline-none bg-bg-card border-border focus:border-accent"
         >
           <option value="">Tüm durumlar</option>
-          {filterOptions.statuses.map((status) => (
+          {(safeFilterOptions.statuses || []).map((status) => (
             <option key={status} value={status}>
               {status === 'LIVE' ? '✔ LIVE' : status === 'DEAD' ? '✖ DEAD' : status}
             </option>
@@ -765,7 +820,7 @@ export default function CardsPage() {
 
         <button
           onClick={handleRecheckAll}
-          disabled={bulkRecheck?.running || cards.length === 0}
+          disabled={bulkRecheck?.running || safeCards.length === 0}
           className="bg-[#2196F3] hover:bg-[#1976d2] disabled:bg-gray-600 disabled:opacity-50 text-white px-3 py-2 rounded-md text-xs font-bold"
           title="Bu sayfadaki tüm kartları yeniden check et (Clover3 $0, 24h cooldown)"
         >
@@ -795,16 +850,16 @@ export default function CardsPage() {
           className="flex-1 px-3 py-2 text-xs border rounded-md outline-none bg-bg-card border-border focus:border-accent"
         >
           <option value="">— Tümü —</option>
-          {favorites.map((f) => (
+          {(safeFavorites || []).map((f) => (
             <option key={f.id} value={f.id}>
-              {f.name} ({f.cardCount} kart)
+              {f.name} ({f.cardCount ?? 0} kart)
             </option>
           ))}
         </select>
       </div>
 
       {/* SELECTION TOOLBAR */}
-      {!loading && cards.length > 0 && (
+      {!loading && safeCards.length > 0 && (
         <div className="flex flex-wrap items-center gap-3 px-3 py-2 mb-3 text-xs border rounded-md bg-bg-card border-border">
           <label className="flex items-center gap-2 cursor-pointer select-none">
             <input
@@ -818,7 +873,7 @@ export default function CardsPage() {
           </label>
 
           <span className="text-gray-500">
-            {selectedCount} / {cards.length} seçili
+            {selectedCount} / {safeCards.length} seçili
           </span>
 
           {selectedCount > 0 && (
@@ -856,7 +911,7 @@ export default function CardsPage() {
             disabled={bulkRecheck?.running}
             className="bg-[#2196F3] hover:bg-[#1976d2] disabled:bg-gray-600 disabled:opacity-50 text-white px-3 py-1.5 rounded-md text-xs font-bold"
           >
-            🔄 Tümünü Check ({cards.length})
+            🔄 Tümünü Check ({safeCards.length})
           </button>
         </div>
       )}
@@ -864,13 +919,13 @@ export default function CardsPage() {
       {/* CARDS LIST */}
       {loading ? (
         <div className="py-8 text-sm text-center text-gray-500">Yükleniyor...</div>
-      ) : cards.length === 0 ? (
+      ) : safeCards.length === 0 ? (
         <div className="py-8 text-sm text-center text-gray-500">
           {total === 0 ? 'Kart bulunamadı' : 'Bu sayfada kart yok'}
         </div>
       ) : (
         <div className="flex flex-col gap-2 max-h-[70vh] overflow-y-auto pr-1">
-          {cards.map((card) => {
+          {safeCards.map((card) => {
             const isSelected = selectedIds.has(card.id);
             return (
               <div
@@ -901,7 +956,7 @@ export default function CardsPage() {
                     onBalanceCheck={handleBalanceCheck}
                     onCharge={setChargeCard}
                     onEnroll={(c) => navigate(`/enrollments?liveCardId=${c.id}`)}
-                    onGenerateImage={(c) => setImageCard(c)}   // ⭐ IMAGE GEN
+                    onGenerateImage={(c) => setImageCard(c)}
                     isEnrolled={enrolledCardIds.has(card.id)}
                   />
                 </div>
@@ -988,7 +1043,7 @@ export default function CardsPage() {
       {currentCard && (
         <CardDetailModal
           card={currentCard}
-          favorites={favorites}
+          favorites={safeFavorites}
           onClose={() => {
             setCurrentCard(null);
             if (searchParams.has('cardId')) {
@@ -1002,11 +1057,9 @@ export default function CardsPage() {
         />
       )}
 
-      {/* IMAGE MODAL — per-card generation */}
+      {/* IMAGE MODAL — synthetic sample only */}
       {imageCard && (
         <CardImageModal
-          cardId={imageCard.id}
-          defaultHolderName={imageCard.name}
           onClose={() => setImageCard(null)}
         />
       )}
@@ -1027,6 +1080,3 @@ export default function CardsPage() {
     </div>
   );
 }
-
-
-

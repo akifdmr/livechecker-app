@@ -14,7 +14,7 @@ module.exports = (deps) => {
   const { cardChecker, dbService, processorRoutingService } = deps;
 
   // ============================================================
-  // ADMIN HELPERS
+  // HELPERS
   // ============================================================
   function isAdminUser(req) {
     return req.user?.role === 'admin';
@@ -49,10 +49,6 @@ module.exports = (deps) => {
     }
   }
 
-  // ============================================================
-  // PROVIDER HATA SINIFLANDIRICI (tek kaynak)
-  // 403/401 → provider_config_error + failover
-  // ============================================================
   function classifyProviderError(e, key, provider) {
     const rawMsg = e?.message || 'unknown';
     const isNetwork = /network|fetch|timeout|ECONN|ETIMEDOUT|ENOTFOUND|socket|aborted/i.test(rawMsg);
@@ -77,12 +73,7 @@ module.exports = (deps) => {
     else reason = 'provider_error';
 
     return {
-      rawMsg,
-      reason,
-      isNetwork,
-      isProviderErr,
-      isHttp403,
-      isZeroUnsupported,
+      rawMsg, reason, isNetwork, isProviderErr, isHttp403, isZeroUnsupported,
       failover: isHttp403 || isProviderErr || isNetwork,
       reasonShort: isHttp403 ? 'Provider kimlik hatası' : undefined,
       reasonLong: isHttp403
@@ -91,9 +82,6 @@ module.exports = (deps) => {
     };
   }
 
-  // ============================================================
-  // HELPERS
-  // ============================================================
   function normalizeProviderKey(key) {
     const k = String(key || '').toLowerCase();
     if (k === 'clover' || k === 'clover3') return 'clover3';
@@ -212,18 +200,6 @@ module.exports = (deps) => {
       duration: raw.duration ?? null,
       actedByAdmin: raw.actedByAdmin === true,
       cardOwnerUserId: raw.cardOwnerUserId ?? null,
-    };
-  }
-
-  function buildTxnBase({ userId, card, action, provider, amount, currency }) {
-    const pan = String(card.pan || '').replace(/\D/g, '');
-    return {
-      userId, cardId: card.id || null, provider, action, mode: 'live',
-      amount: Number(amount) || 0, currency: currency || 'USD',
-      pan,
-      panMasked: pan.length >= 10 ? pan.slice(0, 6) + '****' + pan.slice(-4) : pan,
-      bin: pan.slice(0, 6),
-      brand: card.type || card.brand || null,
     };
   }
 
@@ -672,12 +648,7 @@ module.exports = (deps) => {
     try {
       const { proxy } = cardChecker._getProxy();
       proxyStr = proxy ? proxy.raw : null;
-    } catch (_) 
-    {
-
-
-
-    }
+    } catch (_) {}
 
     const pan = String(card.pan || '').replace(/\D/g, '');
     const currency = key === 'moneris'
@@ -829,77 +800,16 @@ module.exports = (deps) => {
       authCode: result.authCode || null,
       chargeId: result.transactionId || result.chargeId || result.raw?.id || null,
       transactionId: result.transactionId || result.chargeId || result.raw?.id || null,
-      txnId: saved?.id || null,       // ⭐ capture/void/refund için
+      txnId: saved?.id || null,
       refundedAmount, refundTxnId,
       netAmount: amount - refundedAmount,
       voided: false, duration,
       raw: result.raw || null, providerRaw: result.raw || null,
     };
   }
-  function parseUserId(raw) {
-    if (raw === undefined || raw === null || raw === '') return null;
-    const n = parseInt(raw, 10);
-    return Number.isFinite(n) && n > 0 ? n : null;
-  }
 
-  async function recordAdminActionIfAny(req, card, action, extra = {}) {
-    if (!isAdminUser(req)) return;
-    if (!card?.user_id || card.user_id === req.user.id) return;
-    try {
-      await dbService.auditEvent(
-        req.user.id,
-        `admin.${action}`,
-        'live_card',
-        String(card.id || ''),
-        {
-          targetUserId: card.user_id,
-          panMasked: card.pan
-            ? `${String(card.pan).slice(0, 6)}****${String(card.pan).slice(-4)}`
-            : null,
-          ip: req.ip || null,
-          ...extra,
-        }
-      );
-    } catch (e) {
-      console.warn('[AUDIT] admin action:', e.message);
-    }
-  }
-
-  // ⭐ 403/401 → provider_config_error
-  function classifyProviderError(e, key, provider) {
-    const rawMsg = e?.message || 'unknown';
-    const isNetwork = /network|fetch|timeout|ECONN|ETIMEDOUT|ENOTFOUND|socket|aborted/i.test(rawMsg);
-    const isProviderErr = rawMsg.startsWith('PROVIDER_ERROR:');
-    const isHttp403 = /\b40[13]\b|unauthori[sz]ed|forbidden|ip.*(restrict|whitelist)/i.test(rawMsg);
-    const isZeroUnsupported = /zero_auth|invalid_amount|amount_required/i.test(rawMsg);
-
-    if (isHttp403) {
-      console.error(`[${key}] 🔒 AUTH/IP REDDİ (403/401)`, {
-        provider: key,
-        endpoint: provider?.config?.endpoint,
-        merchantId: provider?.config?.merchantId || provider?.config?.storeId,
-        rawMessage: rawMsg.slice(0, 300),
-      });
-    }
-
-    let reason;
-    if (isHttp403) reason = 'provider_config_error';
-    else if (isZeroUnsupported) reason = 'zero_auth_unsupported';
-    else if (isProviderErr) reason = 'provider_error';
-    else if (isNetwork) reason = 'network_error';
-    else reason = 'provider_error';
-
-    return {
-      rawMsg, reason, isNetwork, isProviderErr, isHttp403, isZeroUnsupported,
-      failover: isHttp403 || isProviderErr || isNetwork,
-      reasonShort: isHttp403 ? 'Provider kimlik hatası' : undefined,
-      reasonLong: isHttp403
-        ? `${key} API 403/401 döndü — credential veya IP whitelist kontrolü gerekli`
-        : undefined,
-    };
-  }
   // ============================================================
-  // ⭐ SALE via provider
+  // SALE via provider
   // ============================================================
   async function runSaleViaProvider(card, amount, providerKey, cardChecker, ctx = {}) {
     const { userId } = ctx;
@@ -1014,14 +924,14 @@ module.exports = (deps) => {
       authCode: result.authCode || null,
       chargeId: result.transactionId || result.chargeId || result.raw?.id || null,
       transactionId: result.transactionId || result.chargeId || result.raw?.id || null,
-      txnId: saved?.id || null,       // ⭐ capture/void/refund için
+      txnId: saved?.id || null,
       duration,
       raw: result.raw || null, providerRaw: result.raw || null,
     };
   }
 
   // ============================================================
-  // executeBalanceWithFailover (aynı)
+  // executeBalanceWithFailover
   // ============================================================
   async function executeBalanceWithFailover(card, amount, refundAmount, cardChecker, ctx = {}) {
     const CONFIG = require('../config');
@@ -1058,7 +968,7 @@ module.exports = (deps) => {
   }
 
   // ============================================================
-  // GET /live-cards/filter-options — admin-aware
+  // GET /live-cards/filter-options
   // ============================================================
   router.get('/live-cards/filter-options', authMiddleware, async (req, res) => {
     try {
@@ -1209,7 +1119,7 @@ module.exports = (deps) => {
       }
 
       params.push(parseInt(limit));
-      query += ` ORDER BY lcf.last_imported_at DESC NULLS LAST, CASE WHEN lcf.status = 'LIVE' THEN 0 ELSE 1 END, COALESCE(lcf.last_checked_at, lcf.updated_at) DESC NULLS LAST, lcf.id DESC LIMIT $${params.length}`;
+      query += ` ORDER BY GREATEST(agg.last_txn_at, lcf.last_txn_at, lcf.last_checked_at, cc.last_checked_at, lcf.last_imported_at, lcf.updated_at) DESC NULLS LAST, CASE WHEN lcf.status = 'LIVE' THEN 0 ELSE 1 END, lcf.id DESC LIMIT $${params.length}`;
 
       params.push(parseInt(offset));
       query += ` OFFSET $${params.length}`;
@@ -1306,7 +1216,7 @@ module.exports = (deps) => {
   });
 
   // ============================================================
-  // GET /live-cards/:id — admin-aware
+  // GET /live-cards/:id
   // ============================================================
   router.get('/live-cards/:id', authMiddleware, async (req, res) => {
     const { id } = req.params;
@@ -1445,7 +1355,7 @@ module.exports = (deps) => {
   });
 
   // ============================================================
-  // POST /live-cards/:id/recheck — admin-aware
+  // POST /live-cards/:id/recheck
   // ============================================================
   router.post('/live-cards/:id/recheck', authMiddleware, async (req, res) => {
     const { id } = req.params;
@@ -1508,7 +1418,7 @@ module.exports = (deps) => {
   });
 
   // ============================================================
-  // POST /live-cards/bulk-recheck — admin-aware (değişmedi)
+  // POST /live-cards/bulk-recheck
   // ============================================================
   router.post('/live-cards/bulk-recheck', authMiddleware, async (req, res) => {
     const { ids = [], filter = {}, bulkMode = true } = req.body || {};
@@ -1624,7 +1534,7 @@ module.exports = (deps) => {
   });
 
   // ============================================================
-  // POST /live-cards/:id/balance-check — admin-aware
+  // POST /live-cards/:id/balance-check
   // ============================================================
   router.post('/live-cards/:id/balance-check', authMiddleware, async (req, res) => {
     const { id } = req.params;
@@ -1811,7 +1721,7 @@ module.exports = (deps) => {
   });
 
   // ============================================================
-  // ⭐ POST /charge — manuel / live kart çekimi
+  // POST /charge
   // ============================================================
   router.post('/charge', authMiddleware, async (req, res) => {
     const {

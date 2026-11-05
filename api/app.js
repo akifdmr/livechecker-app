@@ -21,7 +21,7 @@ const path = require('path');
 const http = require('node:http');
 const fs = require('node:fs');
 const config = require('./config');
-const { verifyToken, getSessionIdentity, cookieValue, SESSION_COOKIE } = require('./auth');
+const { verifyToken, authMiddleware, getSessionIdentity, cookieValue, SESSION_COOKIE } = require('./auth');
 
 // ── Core ──
 const BinDatabase = require('./core/BinDatabase');
@@ -44,6 +44,7 @@ const { migrate } = require('./services/MigrationService');
 // ── Routes ──
 const authRoutes = require('./routes/auth');
 const cardsRoutes = require('./routes/cards');
+const creditsRoutes = require('./routes/credits');
 const checkRoutes = require('./routes/check');
 const importRoutes = require('./routes/import');
 const processorDumpRoutes = require('./routes/processor-dumps');
@@ -66,7 +67,9 @@ const posRoutes = require('./routes/pos');
 const ledgerRoutes = require('./routes/ledger');
 const provisionsRoutes = require('./routes/provisions');
 const messagesRoutes = require('./routes/messages');
+const qistPaymentRoutes = require('./routes/qistPayments');
 const cardImageRoutes = require('./routes/cardImage'); // ⭐ YENİ
+const chargeProviderRoutes = require('./providers/chargeProviders'); // ⭐ düzeltildi
 
 // ============================================================
 // ORTAM
@@ -118,7 +121,14 @@ app.use(cors({
   origin: (origin, cb) => cb(null, !origin || allowedFrontendOrigins.has(origin)),
   credentials: true,
 }));
-app.use(express.json({ limit: '10mb' }));
+app.use(express.json({
+  limit: '10mb',
+  verify: (req, _res, buffer) => {
+    if (String(req.originalUrl || req.url).split('?')[0] === '/webhooks/qist') {
+      req.rawBody = Buffer.from(buffer);
+    }
+  },
+}));
 
 // Request logger — TEK kayıt.
 app.use((req, res, next) => {
@@ -144,17 +154,33 @@ app.use((req, res, next) => {
   next();
 });
 
-// ⭐ Card images static serving — UUID filename'ler sayesinde tahmin edilemez
-app.use(
-  '/card-images',
-  express.static(cardImagesPath, {
-    index: false,
-    maxAge: '7d',
-    etag: true,
-    fallthrough: true,
-  })
-);
-console.log(`[CARD-IMAGES] Static serving from: ${cardImagesPath}`);
+// Card image files are private and only generated fictional samples are served.
+app.get('/card-images/:userId/:filename', authMiddleware, async (req, res) => {
+  const userId = Number(req.params.userId);
+  const filename = String(req.params.filename || '');
+  if (!Number.isSafeInteger(userId) || userId < 1 || !/^[a-f0-9]{16}-(front|back|sample)\.png$/i.test(filename)) {
+    return res.status(404).json({ error: 'Görsel bulunamadı' });
+  }
+  if (req.user.role !== 'admin' && Number(req.user.id) !== userId) {
+    return res.status(403).json({ error: 'Bu görsele erişim yetkiniz yok' });
+  }
+  const filePath = path.join(cardImagesPath, String(userId), filename);
+  try {
+    const owned = await DbService.pool.query(
+      `SELECT 1 FROM card_images
+        WHERE user_id=$1 AND bin='000000' AND (front_path=$2 OR back_path=$2)
+        LIMIT 1`,
+      [userId, filePath]
+    );
+    if (!owned.rowCount) return res.status(404).json({ error: 'Görsel bulunamadı' });
+    return res.sendFile(filePath, { maxAge: '1h', etag: true }, (error) => {
+      if (error && !res.headersSent) res.status(error.statusCode || 404).json({ error: 'Görsel bulunamadı' });
+    });
+  } catch {
+    return res.status(503).json({ error: 'Görsel arşivine şu anda erişilemiyor' });
+  }
+});
+app.use('/card-images', (_req, res) => res.status(404).json({ error: 'Görsel bulunamadı' }));
 
 // ⭐ /api prefix strip
 app.use((req, _res, next) => {
@@ -225,6 +251,16 @@ binDb.load();
 const { providers, healths } = ProviderFactory.createAll(config.PROVIDERS, {
   isDev: IS_DEV,
 });
+// Payment-only providers stay out of CardChecker's raw-card provider registry.
+const paymentProviders = { ...providers };
+if (config.GLOBALPAYMENT_GENIUS?.enabled) {
+  const { provider } = ProviderFactory.create(
+    'globalpayments-genius',
+    config.GLOBALPAYMENT_GENIUS
+  );
+  paymentProviders['globalpayments-genius'] = provider;
+  console.log('[PAYMENT_PROVIDER] Global Payments Genius registered for tokenized POS actions.');
+}
 console.log(`\n[BOOT] Ortam: ${APP_ENV} ${IS_DEV ? '(DEV)' : '(PROD)'}`);
 console.log(`[BOOT] Yüklenen provider'lar (${Object.keys(providers).length}):`);
 Object.entries(providers).forEach(([key, p]) => {
@@ -265,7 +301,7 @@ const resinService = new ResinService(
 const importService = new ImportService(cardChecker, resinService, DbService);
 
 // 1️⃣1️⃣ PaymentService
-const paymentService = new PaymentService(providers, DbService);
+const paymentService = new PaymentService(paymentProviders, DbService);
 
 // 1️⃣2️⃣ ProcessorRoutingService
 const processorRoutingService = new ProcessorRoutingService();
@@ -275,6 +311,7 @@ const processorRoutingService = new ProcessorRoutingService();
 // ============================================================
 const deps = {
   providers,
+  paymentProviders,
   healths,
   loadBalancer,
   binDb,
@@ -290,6 +327,7 @@ const deps = {
   processorRoutingService,
   isDev: IS_DEV,
   appEnv: APP_ENV,
+  authenticate: authMiddleware,   // ⭐ ekleyin
 };
 
 // ============================================================
@@ -335,7 +373,11 @@ mount('/',     posRoutes,              'pos');
 mount('/',     ledgerRoutes,           'ledger');
 mount('/',     provisionsRoutes,       'provisions');
 mount('/',     messagesRoutes,         'messages');
+mount('/',     qistPaymentRoutes,     'qistPayments');
 mount('/',     cardImageRoutes,        'cardImage');
+mount('/',     chargeProviderRoutes,   'chargeProviders');
+mount('/',     creditsRoutes,          'credits');
+
 // ============================================================
 // HEALTH
 // ============================================================
