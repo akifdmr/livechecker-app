@@ -12,11 +12,22 @@ module.exports = (deps) => {
   // ------------------------------------------------------------
   // GET /bin/:bin — Tek BIN sorgu (kayıt yok)
   // ------------------------------------------------------------
-  router.get('/bin/:bin', async (req, res) => {
+  router.get('/bin/:bin', authMiddleware, async (req, res) => {
     if (!/^\d{6}$/.test(String(req.params.bin || ''))) {
       return res.status(400).json({ error: 'Tam 6 haneli BIN gerekli' });
     }
     const CONFIG = require('../config');
+    try {
+      await financeService.chargeOperation({
+        userId: req.user.id,
+        role: req.user.role,
+        operation: 'bin_check',
+        referenceId: req.params.bin,
+        idempotencyKey: `bin-check-${req.requestId}`,
+      });
+    } catch (error) {
+      return res.status(error.statusCode || 409).json({ error: error.message, code: error.code || null });
+    }
     const data = await binDb.lookupWithFallback(
       req.params.bin,
       CONFIG.EXTERNAL_BIN_API
@@ -70,24 +81,20 @@ module.exports = (deps) => {
     return res.status(400).json({ error: 'Geçerli BIN bulunamadı' });
   }
 
-  if (req.user.role !== 'admin') {
-    try {
-      const unitFee = await financeService.getFee('bin_check');
-      const totalFee = Math.round(unitFee * parsedBins.length * 100) / 100;
-      if (totalFee > 0) await financeService.spend({
-        userId: req.user.id,
-        amount: totalFee,
-        entryType: 'bin_check',
-        referenceType: 'bin_check',
-        referenceId: String(req.requestId || Date.now()),
-        idempotencyKey: `bin-check-${req.requestId || `${req.user.id}-${Date.now()}`}`,
-      });
-    } catch (error) {
-      return res.status(error.code === 'INSUFFICIENT_CREDITS' ? 402 : (error.statusCode || 409)).json({
-        error: error.code === 'INSUFFICIENT_CREDITS' ? 'Bu BIN sorgusu için yeterli krediniz yok' : error.message,
-        code: error.code || null,
-      });
-    }
+  try {
+    await financeService.chargeOperation({
+      userId: req.user.id,
+      role: req.user.role,
+      operation: 'bin_check',
+      units: parsedBins.length,
+      referenceId: String(req.requestId || Date.now()),
+      idempotencyKey: `bin-check-${req.requestId || `${req.user.id}-${Date.now()}`}`,
+    });
+  } catch (error) {
+    return res.status(error.code === 'INSUFFICIENT_CREDITS' ? 402 : (error.statusCode || 409)).json({
+      error: error.code === 'INSUFFICIENT_CREDITS' ? 'Bu BIN sorgusu için yeterli krediniz yok' : error.message,
+      code: error.code || null,
+    });
   }
 
   console.log(`[BIN-CHECK] ${parsedBins.length} unique BIN sorgulanacak`);

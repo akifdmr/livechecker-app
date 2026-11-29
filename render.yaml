@@ -1,0 +1,100 @@
+services:
+  - type: web
+    name: manager-app-api
+    runtime: docker
+    plan: starter
+    region: frankfurt
+    dockerfilePath: ./Dockerfile.api
+    dockerContext: .
+    healthCheckPath: /health
+    initialDeployHook: npm --prefix api run setup
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: APP_ENV
+        value: production
+      - key: DB_CONNECTION_MODE
+        value: internal
+      - key: DB_INTERNAL_URL
+        fromDatabase:
+          name: manager-app-db
+          property: connectionString
+      - key: JWT_SECRET
+        generateValue: true
+      - key: CVV_SALT
+        generateValue: true
+      - key: PROCESSOR_VAULT_KEY
+        sync: false
+      - key: ADMIN_EMAIL
+        sync: false
+      - key: ADMIN_PASSWORD
+        sync: false
+      - key: SIGNALR_INTERNAL_SECRET
+        fromGroup: manager-app-shared
+      - key: APP_URL
+        fromService:
+          name: manager-app-web
+          type: web
+          envVarKey: RENDER_EXTERNAL_URL
+      - key: FRONTEND_ORIGINS
+        fromService:
+          name: manager-app-web
+          type: web
+          envVarKey: RENDER_EXTERNAL_URL
+
+  - type: web
+    name: manager-app-signalr
+    runtime: docker
+    plan: starter
+    region: frankfurt
+    dockerfilePath: ./Dockerfile.signalr
+    dockerContext: .
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_API_URL
+        fromService:
+          name: manager-app-api
+          type: web
+          envVarKey: RENDER_EXTERNAL_URL
+      - key: SIGNALR_INTERNAL_SECRET
+        fromGroup: manager-app-shared
+      - key: SIGNALR_ALLOWED_ORIGINS
+        fromService:
+          name: manager-app-web
+          type: web
+          envVarKey: RENDER_EXTERNAL_URL
+
+  - type: web
+    name: manager-app-web
+    runtime: static
+    buildCommand: npm ci && npm --prefix web run build
+    staticPublishPath: web/dist
+    routes:
+      - type: rewrite
+        source: /*
+        destination: /index.html
+    envVars:
+      - key: VITE_API_URL
+        fromService:
+          name: manager-app-api
+          type: web
+          envVarKey: RENDER_EXTERNAL_URL
+      - key: VITE_SIGNALR_URL
+        fromService:
+          name: manager-app-signalr
+          type: web
+          envVarKey: RENDER_EXTERNAL_URL
+
+databases:
+  - name: manager-app-db
+    databaseName: manager_app
+    user: manager_app
+    plan: 0.1c-256mb
+    region: frankfurt
+    postgresMajorVersion: "17"
+
+envVarGroups:
+  - name: manager-app-shared
+    envVars:
+      - key: SIGNALR_INTERNAL_SECRET
+        generateValue: true

@@ -1,8 +1,16 @@
 const db = require('../db');
 
 const ALLOWED_SETTINGS = new Set(['fees', 'default_currency', 'default_provider']);
-const ALLOWED_ENTRY_TYPES = new Set(['admin_grant', 'bin_check', 'capture_fee', 'adjustment']);
-const ALLOWED_REFERENCE_TYPES = new Set(['bin_check', 'merchant_transaction', 'provision', 'credit_request']);
+const FEE_OPERATIONS = new Set([
+  'bin_check', 'hosted_checkout', 'enrollment_create', 'pos_sale', 'pos_preauth',
+  'capture', 'refund', 'void', 'card_image_mock',
+]);
+const ALLOWED_ENTRY_TYPES = new Set(['admin_grant', 'credit_payment', 'bin_check', 'capture_fee', 'operation_fee', 'adjustment']);
+const ALLOWED_REFERENCE_TYPES = new Set([
+  'bin_check', 'merchant_transaction', 'provision', 'credit_request', 'admin_grant',
+  'pos_sale', 'pos_preauth', 'capture', 'refund', 'void', 'card_image_mock',
+  'hosted_checkout', 'enrollment_create',
+]);
 
 function money(value, { allowZero = false } = {}) {
   const amount = Number(value);
@@ -39,10 +47,11 @@ class CreditsSettingsService {
       referenceType,
       referenceId,
       idempotencyKey,
+      note: referenceType ? `İşlem ücreti: ${referenceType}` : null,
     });
   }
 
-  async grant({ userId, amount, entryType = 'admin_grant', referenceType = null, referenceId = null, idempotencyKey = null, createdBy }) {
+  async grant({ userId, amount, entryType = 'admin_grant', referenceType = null, referenceId = null, idempotencyKey = null, createdBy, note = null }) {
     return this._changeBalance({
       userId,
       amount: money(amount),
@@ -51,6 +60,7 @@ class CreditsSettingsService {
       referenceId,
       idempotencyKey,
       createdBy,
+      note: note == null ? null : String(note).trim().slice(0, 500),
     });
   }
 
@@ -72,10 +82,13 @@ class CreditsSettingsService {
     try {
       await client.query('BEGIN');
       const userResult = await client.query(
-        'SELECT credits FROM users WHERE id=$1 AND is_active=true FOR UPDATE',
+        'SELECT credits, role FROM users WHERE id=$1 AND is_active=true FOR UPDATE',
         [input.userId]
       );
       if (!userResult.rowCount) throw Object.assign(new Error('Kullanıcı bulunamadı'), { statusCode: 404 });
+      if (input.entryType === 'admin_grant' && userResult.rows[0].role === 'admin') {
+        throw Object.assign(new Error('Admin hesaplarına kredi yüklenemez'), { statusCode: 400 });
+      }
 
       if (input.idempotencyKey) {
         const existing = await client.query(
@@ -101,16 +114,16 @@ class CreditsSettingsService {
       await client.query(
         `INSERT INTO credit_ledger
           (user_id, amount, balance_after, entry_type, reference_type, reference_id,
-           idempotency_key, created_by)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
+           idempotency_key, created_by, note)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
         [input.userId, input.amount, next, input.entryType, input.referenceType,
-          input.referenceId, input.idempotencyKey, input.createdBy || null]
+          input.referenceId, input.idempotencyKey, input.createdBy || null, input.note || null]
       );
       await client.query(
         `INSERT INTO audit_events(user_id, action, resource_type, resource_id, metadata)
          VALUES ($1,$2,'credit_ledger',$3,$4::jsonb)`,
         [input.createdBy || input.userId, `credits.${input.entryType}`, String(input.userId),
-          JSON.stringify({ amount: input.amount, balance: next, referenceType: input.referenceType, referenceId: input.referenceId })]
+          JSON.stringify({ amount: input.amount, balance: next, referenceType: input.referenceType, referenceId: input.referenceId, ...(input.note ? { note: input.note } : {}) })]
       );
       await client.query('COMMIT');
       return { balance: next, duplicate: false };
@@ -139,7 +152,7 @@ class CreditsSettingsService {
       if (!value || typeof value !== 'object' || Array.isArray(value)) {
         throw Object.assign(new Error('fees bir nesne olmalı'), { statusCode: 400 });
       }
-      const unknown = Object.keys(value).filter((feeKey) => !['bin_check', 'capture'].includes(feeKey));
+      const unknown = Object.keys(value).filter((feeKey) => !FEE_OPERATIONS.has(feeKey));
       if (unknown.length) throw Object.assign(new Error('Desteklenmeyen ücret anahtarı'), { statusCode: 400 });
       for (const feeAmount of Object.values(value)) money(feeAmount, { allowZero: true });
     }
@@ -179,8 +192,7 @@ class CreditsSettingsService {
   }
 
   async getFee(operation) {
-    const allowed = new Set(['bin_check', 'capture']);
-    if (!allowed.has(operation)) {
+    if (!FEE_OPERATIONS.has(operation)) {
       throw Object.assign(new Error('Bu işlem için ücret tanımlaması desteklenmiyor'), { statusCode: 400 });
     }
     const result = await this.pool.query(
@@ -194,6 +206,64 @@ class CreditsSettingsService {
     return money(configured, { allowZero: true });
   }
 
+  async chargeOperation({ userId, role, operation, units = 1, referenceId, idempotencyKey }) {
+    if (role === 'admin') return { amount: 0, balance: null, bypassed: true };
+    const normalizedUnits = Number(units);
+    if (!Number.isSafeInteger(normalizedUnits) || normalizedUnits < 1 || normalizedUnits > 1000) {
+      throw Object.assign(new Error('İşlem adedi geçersiz'), { statusCode: 400 });
+    }
+    const amount = Math.round((await this.getFee(operation)) * normalizedUnits * 100) / 100;
+    if (amount === 0) {
+      const balance = await this.getBalance(userId);
+      if (balance <= 0) {
+        throw Object.assign(new Error('İşlem için hesabınızda kredi bulunmalı'), {
+          statusCode: 402, code: 'INSUFFICIENT_CREDITS',
+        });
+      }
+      return { amount: 0, balance, bypassed: false };
+    }
+    const result = await this.spend({
+      userId, amount, entryType: 'operation_fee', referenceType: operation,
+      referenceId, idempotencyKey,
+    });
+    return { amount, ...result, bypassed: false };
+  }
+
+  async refundOperation({ userId, role, operation, amount, referenceId, idempotencyKey }) {
+    if (role === 'admin' || Number(amount) <= 0) return { refunded: false };
+    const result = await this.grant({
+      userId, amount, entryType: 'adjustment', referenceType: operation,
+      referenceId, idempotencyKey: `refund-${idempotencyKey}`, createdBy: userId,
+    });
+    return { refunded: true, ...result };
+  }
+
+  async runBilledOperation({ userId, role, operation, referenceId, idempotencyKey, execute }) {
+    if (typeof execute !== 'function') throw Object.assign(new Error('İşlem handler gerekli'), { statusCode: 500 });
+    const charge = await this.chargeOperation({ userId, role, operation, referenceId, idempotencyKey });
+    let refunded = false;
+    const refund = async () => {
+      if (!charge.amount || refunded) return;
+      try {
+        await this.refundOperation({ userId, role, operation, amount: charge.amount, referenceId, idempotencyKey });
+        refunded = true;
+      } catch {
+        throw Object.assign(new Error('İşlem başarısız oldu ancak kredi iadesi tamamlanamadı; yöneticiyle iletişime geçin.'), {
+          statusCode: 503, code: 'CREDIT_REFUND_PENDING',
+        });
+      }
+    };
+    try {
+      const result = await execute();
+      if (result?.success === false && !result.actionRequired) await refund();
+      return result;
+    } catch (error) {
+      if (error.code === 'CREDIT_REFUND_PENDING') throw error;
+      await refund();
+      throw error;
+    }
+  }
+
   async getDefaultProvider() {
     const result = await this.pool.query(
       `SELECT setting_value FROM settings WHERE setting_key='default_provider'`
@@ -203,4 +273,4 @@ class CreditsSettingsService {
   }
 }
 
-module.exports = { CreditsSettingsService, validSettingKey };
+module.exports = { CreditsSettingsService, validSettingKey, FEE_OPERATIONS };

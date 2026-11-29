@@ -1,12 +1,29 @@
-// ============================================================
-// src/api/charge.ts — birleşik sürüm
-// ⭐ 403/401 → provider_config_error olarak normalize edilir.
-// ============================================================
+// src/api/charge.ts
 import { api } from './client';
-import { normalizeBalance } from './normalize';
 import type { ChargePayload } from './types';
 
 export type ChargeOperation = 'sale' | 'preauth' | 'live_check';
+
+export type ProviderOption = {
+  key: string;
+  label: string;
+  type: string;
+  currency: string;
+  enabled: boolean;
+  available?: boolean;
+  priority?: number;
+  operationPriorities?: Record<string, number>;
+  operations?: string[];
+  modalOperations?: Array<'sale' | 'preauth' | 'live_check'>;
+  capabilities: {
+    sale: boolean;
+    preauth: boolean;
+    capture: boolean;
+    void: boolean;
+    refund: boolean;
+    zeroAuth: boolean;
+  };
+};
 
 export type ChargeInput = {
   amount: number;
@@ -53,56 +70,21 @@ export type ChargeResult = {
   [key: string]: any;
 };
 
-// ============================================================
-// ⭐ ORTAK WRAPPER — 403/401 → provider_config_error
-// ============================================================
-async function wrapCharge(p: Promise<{ data: any }>): Promise<ChargeResult> {
-  try {
-    const { data } = await p;
-    return normalizeBalance(data) as unknown as ChargeResult;
-  } catch (e: any) {
-    const httpStatus = e?.response?.status;
-    const body = e?.response?.data;
-    const msg = body?.message || body?.error || e?.message || 'İşlem başarısız';
+const hostedOnly = (): never => {
+  throw new Error('Eski kart charge akışı kapalı. Sağlayıcı tokenı veya enrollment ile POS ekranını kullanın.');
+};
 
-    // 403/401 → credential / IP whitelist sorunu
-    if (httpStatus === 403 || httpStatus === 401) {
-      console.error('[CHARGE] 🔒 403/401', { body, msg });
-      return {
-        success: false,
-        status: 'ERROR',
-        reason: 'provider_config_error',
-        reasonShort: 'Provider kimlik hatası',
-        reasonLong:
-          'Provider API 403/401 döndü. Credential (API key / transaction key / merchant ID) ' +
-          'veya IP whitelist kontrolü gerekli.',
-        message: msg,
-        raw: body,
-      } as ChargeResult;
-    }
-
-    throw e;
-  }
-}
-
-// ============================================================
-// CHARGE API
-// ============================================================
 export const chargeApi = {
-  charge: (card: string, input: ChargeInput) =>
-    wrapCharge(api.post('/charge', {
-      card, ...input, operation: input.operation || 'sale',
-    })),
+  providers: async (): Promise<ProviderOption[]> => {
+    const { data } = await api.get('/charge/providers');
+    return data.providers || [];
+  },
 
-  chargeById: (cardId: number, input: ChargeInput) =>
-    wrapCharge(api.post('/charge', {
-      cardId, ...input, operation: input.operation || 'sale',
-    })),
+  charge: async (_card: string, _input: ChargeInput): Promise<ChargeResult> => hostedOnly(),
 
-  execute: (payload: ChargePayload) =>
-    wrapCharge(api.post('/charge', {
-      ...payload, operation: (payload as any).operation || 'sale',
-    })),
+  chargeById: async (_cardId: number, _input: ChargeInput): Promise<ChargeResult> => hostedOnly(),
+
+  execute: async (_payload: ChargePayload): Promise<ChargeResult> => hostedOnly(),
 
   capture: async (txnId: number, amount: number) => {
     const { data } = await api.post(

@@ -140,6 +140,18 @@ router.get('/me', authMiddleware, async (req, res) => {
   }
 });
 
+router.get('/action-bans', authMiddleware, async (req, res, next) => {
+  try {
+    const result = await db.pool.query(
+      `SELECT action_key, reason, updated_at
+         FROM user_action_bans WHERE user_id=$1 ORDER BY action_key`,
+      [req.user.id]
+    );
+    res.set('Cache-Control', 'no-store');
+    return res.json({ bans: result.rows });
+  } catch (error) { return next(error); }
+});
+
 // ============================================================
 // GET /auth/sessions
 // ============================================================

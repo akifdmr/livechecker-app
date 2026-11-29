@@ -37,6 +37,18 @@ export default defineConfig({
         secure: false,
         rewrite: (path) => path.replace(/^\/api/, ""),
       },
+      "/card-images": {
+        target: "http://127.0.0.1:3000",
+        changeOrigin: true,
+        xfwd: true,
+        secure: false,
+      },
+      "/hubs/messages": {
+        target: "http://127.0.0.1:5001",
+        changeOrigin: true,
+        ws: true,
+        secure: false,
+      },
     },
   },
   preview: {

@@ -7,7 +7,7 @@ export type GeneratedCardImage = {
   success: boolean;
   id: number;
   bin: string;
-  cardholder_name: string;
+  cardholder_name: 'SAMPLE';
   pan_masked?: string;
   meta: {
     bin: string;
@@ -44,17 +44,8 @@ export type ArchivedImage = {
 };
 
 export const cardImageApi = {
-  generateFromCard: async (cardId: number, cardholderName?: string): Promise<GeneratedCardImage> => {
-    const { data } = await api.post(`/card-image/card/${cardId}`, {
-      cardholder_name: cardholderName,
-    });
-    return data;
-  },
-
-  generateFromPan: async (input: {
-    pan: string; expiry: string; cvv: string; cardholder_name: string;
-  }): Promise<GeneratedCardImage> => {
-    const { data } = await api.post('/card-image', input);
+  generateMock: async (): Promise<GeneratedCardImage> => {
+    const { data } = await api.post('/card-image/mock');
     return data;
   },
 

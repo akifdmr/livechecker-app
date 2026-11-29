@@ -621,6 +621,44 @@ class PaymentService {
     };
   }
 
+  async captureHostedOrder({ userId, requestId, providerKey, orderId, payerId }) {
+    const provider = this._provider(providerKey);
+    if (!['paypal', 'paypal-nvp'].includes(provider.type) || typeof provider.captureOrder !== 'function') {
+      throw Object.assign(new Error('Hosted order capture desteklenmiyor.'), { statusCode: 400, code: 'OPERATION_UNSUPPORTED' });
+    }
+    await this.db.pool.query('SELECT 1');
+    const result = provider.type === 'paypal-nvp'
+      ? await provider.captureOrder(orderId, payerId, userId, requestId)
+      : await provider.captureOrder(orderId, requestId, userId);
+    const normalized = {
+      ...result,
+      transactionId: result.captureId || result.orderId || orderId,
+      status: result.success ? 'captured' : 'declined',
+      providerStatus: result.status || null,
+    };
+    const tx = await this.db.createMerchantTransaction({
+      userId,
+      provider: providerKey,
+      providerTransactionId: normalized.transactionId,
+      operation: 'sale',
+      status: result.success ? 'captured' : 'declined',
+      amount: Number(result.amount) || 0,
+      currency: result.currency || provider.config?.currency || 'USD',
+      orderId: result.orderId || orderId,
+      idempotencyKey: requestId,
+      errorCode: result.success ? null : 'PAYPAL_CAPTURE_NOT_COMPLETED',
+      rawResponse: safeProviderResponse(normalized),
+    });
+    return {
+      ...publicProviderResult(normalized),
+      requestId: requestId || null,
+      internalTransactionId: tx?.id || null,
+      transactionRecorded: Boolean(tx),
+      provider: providerKey,
+      operation: 'sale',
+    };
+  }
+
 }
 
 module.exports = PaymentService;

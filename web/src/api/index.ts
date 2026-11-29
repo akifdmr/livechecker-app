@@ -22,6 +22,8 @@ export type {
 // SUB-MODULES
 // ============================================================
 
+export { checkoutApi } from './checkout';
+
 export { authApi } from './auth';
 
 export { cardsApi } from './cards';
@@ -43,7 +45,7 @@ export {
   subscriptionApi
 } from './admin';
 
-export { chargeApi } from './charge';
+export { chargeApi, type ProviderOption } from './charge';
 
 export { processorRoutingApi } from './processorRouting';
 

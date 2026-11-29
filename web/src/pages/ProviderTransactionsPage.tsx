@@ -1,8 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { providerTransactionsApi, type ProviderTxnFilters } from '../api';
+import { adminApi, providerTransactionsApi, type ProviderTxnFilters } from '../api';
 
-const PROVIDERS = ['', 'clover3', 'authorize3', 'moneris'];
 const ACTIONS = ['', 'live_check', 'preauth', 'auth', 'sale', 'capture', 'refund', 'void'];
 const STATUSES = ['', 'approved', 'declined', 'error', 'captured', 'refunded', 'partially_refunded', 'voided'];
 
@@ -14,6 +13,7 @@ function money(value: unknown) {
 export default function ProviderTransactionsPage() {
   const navigate = useNavigate();
   const [rows, setRows] = useState<any[]>([]);
+  const [providers, setProviders] = useState<any[]>([]);
   const [total, setTotal] = useState(0);
   const [filters, setFilters] = useState<ProviderTxnFilters>({
     provider: '',
@@ -26,6 +26,21 @@ export default function ProviderTransactionsPage() {
   const [loading, setLoading] = useState(false);
   const [busy, setBusy] = useState<number | null>(null);
   const [error, setError] = useState('');
+
+  useEffect(() => {
+    let cancelled = false;
+    const refreshProviders = async () => {
+      if (document.visibilityState === 'hidden') return;
+      try {
+        const data = await adminApi.providers();
+        if (!cancelled) setProviders(data.providers || []);
+      } catch { /* keep last filter options */ }
+    };
+    void refreshProviders();
+    const timer = window.setInterval(() => void refreshProviders(), 5000);
+    window.addEventListener('focus', refreshProviders);
+    return () => { cancelled = true; window.clearInterval(timer); window.removeEventListener('focus', refreshProviders); };
+  }, []);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -147,7 +162,11 @@ export default function ProviderTransactionsPage() {
           onChange={(e) => setFilters((f) => ({ ...f, provider: e.target.value || undefined, offset: 0 }))}
           className="px-2 py-2 text-xs border rounded bg-bg-input border-border"
         >
-          {PROVIDERS.map((p) => <option key={p} value={p}>{p || 'Tüm provider'}</option>)}
+          <option value="">Tüm provider</option>
+          {Array.from(new Set([
+            ...providers.map((p) => p.key),
+            ...rows.map((r) => r.provider),
+          ].filter(Boolean))).sort().map((p) => <option key={p} value={p}>{p}</option>)}
         </select>
 
         <select

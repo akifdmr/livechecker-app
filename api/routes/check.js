@@ -11,6 +11,7 @@ module.exports = (deps) => {
   // POST /check — Tek kart kontrolü
   // ============================================================
   router.post('/check', authMiddleware, async (req, res) => {
+    return res.status(410).json({ code: 'HOSTED_PAYMENT_REQUIRED', error: 'Ham kart kontrolü kapalı. İşlemi sağlayıcının hosted/tokenization POS akışından başlatın.' });
     try {
       const { card, mode = 'verify' } = req.body || {};
       if (!card) return res.status(400).json({ error: 'card gerekli' });
@@ -50,6 +51,7 @@ module.exports = (deps) => {
   // POST /preauth — auth-only (provider-aware)
   // ============================================================
   router.post('/preauth', authMiddleware, async (req, res) => {
+    return res.status(410).json({ code: 'HOSTED_PAYMENT_REQUIRED', error: 'Ham kart preauth kapalı. Tokenize edilmiş ödeme yöntemiyle POS akışını kullanın.' });
     try {
       const { card, amount, providerKey } = req.body || {};
       if (!card) return res.status(400).json({ error: 'card gerekli' });
@@ -73,6 +75,7 @@ module.exports = (deps) => {
   // POST /capture
   // ============================================================
   router.post('/capture', authMiddleware, async (req, res) => {
+    return res.status(410).json({ code: 'LEGACY_PAYMENT_ROUTE_DISABLED', error: 'Eski capture uç noktası kapalı. Kayıtlı sağlayıcı işlemi akışını kullanın.' });
     try {
       const { paymentId, amount, providerKey } = req.body || {};
       if (!paymentId || !amount || !providerKey) {
@@ -90,6 +93,7 @@ module.exports = (deps) => {
   // POST /refund
   // ============================================================
   router.post('/refund', authMiddleware, async (req, res) => {
+    return res.status(410).json({ code: 'LEGACY_PAYMENT_ROUTE_DISABLED', error: 'Eski refund uç noktası kapalı. Kayıtlı sağlayıcı işlemi akışını kullanın.' });
     try {
       const { paymentId, amount, providerKey } = req.body || {};
       if (!paymentId || !amount || !providerKey) {
@@ -118,6 +122,7 @@ module.exports = (deps) => {
   // POST /check-stream — NDJSON streaming toplu kart işlemi
   // ============================================================
   router.post('/check-stream', authMiddleware, async (req, res) => {
+    return res.status(410).json({ code: 'HOSTED_PAYMENT_REQUIRED', error: 'Ham kart toplu kontrolü kapalı. Kart listesiyle ödeme/verification desteklenmiyor.' });
     const { cards, provider = null, operation = 'live_check', amount = 0 } = req.body || {};
 
     if (!Array.isArray(cards) || cards.length === 0) {
@@ -132,6 +137,18 @@ module.exports = (deps) => {
     }
     if (provider != null && !['moneris', 'clover3', 'authorize3', ''].includes(provider)) {
       return res.status(400).json({ error: `geçersiz provider: ${provider}` });
+    }
+    if (String(provider || '').toLowerCase() === 'clover3') {
+      return res.status(400).json({
+        code: 'CLOVER_HOSTED_TOKEN_REQUIRED',
+        error: 'Clover eComm API toplu ham kart listesi kabul etmez. Clover POS ekranında Hosted iFrame ile üretilen clv_ tokenı üzerinden kart sahibinin işlemini başlatın.',
+      });
+    }
+    if (!provider) {
+      return res.status(400).json({
+        code: 'TOKENIZED_PAYMENT_REQUIRED',
+        error: 'Otomatik toplu işlem ham kart verisi kabul etmez. Ödeme için POS ekranında sağlayıcının Hosted Checkout veya tokenizasyon akışını kullanın.',
+      });
     }
 
     res.setHeader('Content-Type', 'application/x-ndjson');
@@ -161,6 +178,7 @@ module.exports = (deps) => {
   // POST /selenium-check (legacy — korundu)
   // ============================================================
   router.post('/selenium-check', authMiddleware, async (req, res) => {
+    return res.status(410).json({ code: 'HOSTED_PAYMENT_REQUIRED', error: 'Otomatik ham kart kontrolü kapalı.' });
     const { cards } = req.body || {};
     if (!Array.isArray(cards) || cards.length === 0) {
       return res.status(400).json({ error: 'cards array gerekli' });

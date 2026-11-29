@@ -1,305 +1,146 @@
-// ============================================================
-// CHARGE ROUTES — auth / capture / refund / sale
-// + display_reason / display_message tracking
-// ============================================================
 const express = require('express');
-const router = express.Router();
+const config = require('../config');
 const { authMiddleware } = require('../auth');
-const CardParser = require('../services/CardParser');
-const db = require('../db');
-const CONFIG = require('../config');
-const { mapReason } = require('../utils/reasonMapper');
+const CHARGE_PROVIDER_TYPES = new Set(['clover', 'authorize']);
+const TYPE_LABEL = { clover: 'Clover', authorize: 'Authorize.net' };
 
-module.exports = (deps) => {
-  const { providers, processorRoutingService } = deps;
+module.exports = function registerChargeRoutes(deps) {
+  const router = express.Router();
+  const adminOnly = (req, res) => {
+    if (req.user?.role === 'admin') return true;
+    res.status(403).json({ error: 'Admin gerekli' });
+    return false;
+  };
 
-  // ------------------------------------------------------------
-  // POST /charge
-  // ------------------------------------------------------------
-  router.post('/charge', authMiddleware, async (req, res) => {
-    if (req.user.role !== 'admin') {
-      return res.status(403).json({ error: 'Admin gerekli' });
-    }
-
-    const {
-      card, amount, provider: forcedProvider,
-      operation = 'preauth',
-      refundAmount = null,
-      capture = false,
-      liveCardId = null,
-    } = req.body;
-
-    if (!card) return res.status(400).json({ error: 'card gerekli' });
-
-    const isLiveCheck = operation === 'live_check';
-    const numericAmount = isLiveCheck ? 0 : parseFloat(amount);
-
-    if (!isLiveCheck && (!numericAmount || numericAmount <= 0)) {
-      return res.status(400).json({ error: 'amount > 0 olmalı' });
-    }
-
-    const parsed = CardParser.parseSimple(card);
-    if (!parsed) return res.status(400).json({ error: 'geçersiz format' });
-
-    let providerKey = forcedProvider;
-    if (!providerKey) {
-      try {
-        providerKey = await processorRoutingService.resolveProvider(
-          req.user.id, parsed.pan, 'clover3'
-        );
-      } catch (_) {
-        providerKey = 'clover3';
-      }
-    }
-
-    const provider = providers[providerKey];
-    if (!provider) {
-      return res.status(400).json({ error: `Provider bulunamadı: ${providerKey}` });
-    }
-
-    const currency = providerKey === 'moneris' ? (CONFIG.MONERIS_CURRENCY || 'CAD') : 'USD';
-
-    const startTime = Date.now();
-    const cardMask = parsed.pan.slice(0, 6) + '****' + parsed.pan.slice(-4);
-
+  router.get('/admin/providers', authMiddleware, async (req, res) => {
+    if (!adminOnly(req, res)) return;
     try {
-      let result;
-      if (isLiveCheck) {
-        result = await provider.verify(parsed, null);
-      } else if (operation === 'preauth') {
-        const fn = provider.preauth || provider.preAuth;
-        if (typeof fn !== 'function') {
-          return res.status(400).json({ error: `${providerKey} preauth desteklemiyor` });
-        }
-        result = await fn.call(provider, parsed, numericAmount, null);
-      } else if (operation === 'sale') {
-        if (typeof provider.sale !== 'function') {
-          return res.status(400).json({ error: `${providerKey} sale desteklemiyor` });
-        }
-        result = await provider.sale(parsed, numericAmount, null);
-      } else {
-        return res.status(400).json({ error: 'invalid operation' });
-      }
-
-      const txnId = result.transactionId || result.chargeId || result.raw?.id || null;
-
-      const mapped = mapReason(
-        result.reason || (result.success ? 'approved' : 'declined'),
-        result.message || result.raw?.error?.message || result.raw?.message || null
-      );
-
-      const parentLog = await db.pool.query(
-        `INSERT INTO charge_audit
-         (user_id, provider, action, operation, amount, currency, status, reason,
-          display_reason, display_message,
-          provider_txn_id, pan_masked, bin, brand, raw, duration_ms, live_card_id)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
-         RETURNING id`,
-        [
-          req.user.id, providerKey,
-          isLiveCheck ? 'live_check' : operation,
-          operation,
-          numericAmount, currency,
-          result.success ? 'approved' : 'declined',
-          result.reason || null,
-          mapped.short,
-          mapped.long,
-          txnId, cardMask,
-          parsed.pan.slice(0, 6), parsed.brand || null,
-          JSON.stringify(result.raw || result),
-          Date.now() - startTime, liveCardId,
-        ]
-      );
-      const parentId = parentLog.rows[0].id;
-
-      let refundInfo = null;
-      if (result.success && !isLiveCheck && refundAmount > 0 && txnId
-          && typeof provider.refund === 'function') {
-        const rAmt = Math.min(Number(refundAmount), numericAmount);
-        try {
-          const r = await provider.refund(txnId, rAmt, null);
-          refundInfo = { success: !!r.success, amount: r.success ? rAmt : 0, reason: r.reason || null };
-
-          const rMapped = mapReason(
-            r.success ? 'approved' : (r.reason || 'provider_error'),
-            r.message || r.raw?.error?.message || null
-          );
-
-          await db.pool.query(
-            `INSERT INTO charge_audit
-             (user_id, provider, action, operation, amount, currency, status, reason,
-              display_reason, display_message,
-              provider_txn_id, parent_id, pan_masked, bin, brand, raw, duration_ms, live_card_id)
-             VALUES ($1,$2,'refund','refund',$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)`,
-            [
-              req.user.id, providerKey, rAmt, currency,
-              r.success ? 'approved' : 'error',
-              r.success ? 'partial_refund' : (r.reason || 'refund_failed'),
-              r.success ? 'Kısmi iade' : rMapped.short,
-              r.success ? `$${rAmt} iade edildi` : rMapped.long,
-              txnId, parentId, cardMask, parsed.pan.slice(0, 6),
-              parsed.brand || null, JSON.stringify(r.raw || r),
-              Date.now() - startTime, liveCardId,
-            ]
-          );
-        } catch (e) {
-          refundInfo = { success: false, amount: 0, reason: e.message };
-        }
-      }
-
-      let captureInfo = null;
-      if (result.success && capture && txnId && typeof provider.capture === 'function') {
-        try {
-          const c = await provider.capture(txnId, numericAmount, null);
-          captureInfo = {
-            success: !!c.success,
-            amount: c.success ? numericAmount : 0,
-            reason: c.reason || null,
-          };
-
-          const cMapped = mapReason(
-            c.success ? 'approved' : (c.reason || 'provider_error'),
-            c.message || c.raw?.error?.message || null
-          );
-
-          await db.pool.query(
-            `INSERT INTO charge_audit
-             (user_id, provider, action, operation, amount, currency, status, reason,
-              display_reason, display_message,
-              provider_txn_id, parent_id, pan_masked, bin, brand, raw, duration_ms, live_card_id)
-             VALUES ($1,$2,'capture','capture',$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)`,
-            [
-              req.user.id, providerKey, numericAmount, currency,
-              c.success ? 'approved' : 'error',
-              c.success ? 'captured' : (c.reason || 'capture_failed'),
-              c.success ? 'Capture edildi' : cMapped.short,
-              c.success ? `$${numericAmount} çekildi` : cMapped.long,
-              txnId, parentId, cardMask, parsed.pan.slice(0, 6),
-              parsed.brand || null, JSON.stringify(c.raw || c),
-              Date.now() - startTime, liveCardId,
-            ]
-          );
-        } catch (e) {
-          captureInfo = { success: false, amount: 0, reason: e.message };
-        }
-      }
-
-      if (result.success && liveCardId) {
-        const authCol = operation === 'sale' ? 'total_sold' : 'total_auth';
-        const addAuth = isLiveCheck ? 0 : numericAmount;
-        await db.pool.query(
-          `UPDATE live_cards_full
-              SET ${authCol} = COALESCE(${authCol}, 0) + $2,
-                  total_refunded = COALESCE(total_refunded, 0) + $3,
-                  total_captured = COALESCE(total_captured, 0) + $4,
-                  last_provider = $5, last_txn_at = NOW(), last_auth_at = NOW(),
-                  status = 'LIVE', last_checked_at = NOW()
-            WHERE id = $1`,
-          [liveCardId, addAuth, refundInfo?.amount || 0, captureInfo?.amount || 0, providerKey]
-        ).catch(() => {});
-      }
-
-      // ⭐ Doğru statü
-      const finalStatus = result.success
-        ? (operation === 'preauth' && !captureInfo?.success
-            ? 'APPROVED'
-            : 'APPROVED')
-        : 'DECLINED';
-
-      res.json({
-        success: !!result.success,
-        status: finalStatus,
-        reason: result.reason || 'unknown',
-        reasonShort: mapped.short,
-        reasonLong: mapped.long,
-        severity: mapped.severity,
-        rawMessage: mapped.raw,
-        operation,
-        provider: provider.name,
-        providerKey,
-        liveCardId,
-        amount: numericAmount,
-        refundedAmount: refundInfo?.amount || 0,
-        netAmount: numericAmount - (refundInfo?.amount || 0),
-        capturedAmount: captureInfo?.amount || 0,
-        captured: !!captureInfo?.success,
-        voided: false,
-        currency,
-        authCode: result.authCode || result.raw?.authCode || result.raw?.auth_code || null,
-        chargeId: txnId,
-        txnId: parentId,
-        refund: refundInfo,
-        capture: captureInfo,
-        avs: result.avs || null,
-        cvv: result.cvv || null,
-        proxy: null,
-        duration: Date.now() - startTime,
-        error: result.success ? null : {
-          code: result.providerCode || null,
-          message: result.message || null,
-        },
-        raw: result.raw,
-      });
+      await deps.providerRegistry?.ensureLoaded();
+      const providers = deps.providerRegistry
+        ? await deps.providerRegistry.list()
+        : [];
+      res.set('Cache-Control', 'no-store');
+      res.json({ providers, credentialStorageReady: /^[a-f\d]{64}$/i.test(String(config.PROCESSOR_VAULT_KEY || '')) });
     } catch (e) {
-      console.error(`[CHARGE] ${providerKey}:`, e.message);
-      res.status(500).json({
-        success: false, status: 'ERROR', reason: 'provider_error',
-        error: { message: e.message },
-      });
+      res.status(e.statusCode || 503).json({ error: e.code === 'VAULT_KEY_MISSING'
+        ? 'Provider sırlarını saklamak için sunucuda PROCESSOR_VAULT_KEY ayarlayın.'
+        : 'Provider listesi alınamadı.' });
     }
   });
 
-  // ------------------------------------------------------------
-  // GET /charge/history
-  // ------------------------------------------------------------
-  router.get('/charge/history', authMiddleware, async (req, res) => {
+  router.post('/admin/providers', authMiddleware, async (req, res) => {
+    if (!adminOnly(req, res)) return;
     try {
-      const {
-        action, status, provider,
-        limit = 100, offset = 0,
-        scope = 'mine',
-        liveCardId,
-        reason,
-      } = req.query;
-
-      const isAdmin = req.user.role === 'admin';
-      const userFilter = isAdmin && scope === 'all' ? null : req.user.id;
-
-      let q = `SELECT * FROM charge_audit WHERE 1=1`;
-      const params = [];
-
-      if (userFilter != null) { params.push(userFilter); q += ` AND user_id = $${params.length}`; }
-      if (action) { params.push(action); q += ` AND action = $${params.length}`; }
-      if (status) { params.push(status); q += ` AND status = $${params.length}`; }
-      if (provider) { params.push(provider); q += ` AND provider = $${params.length}`; }
-      if (liveCardId) { params.push(parseInt(liveCardId)); q += ` AND live_card_id = $${params.length}`; }
-      if (reason) { params.push(`%${reason}%`); q += ` AND reason ILIKE $${params.length}`; }
-
-      params.push(parseInt(limit));
-      q += ` ORDER BY id DESC LIMIT $${params.length}`;
-
-      params.push(parseInt(offset));
-      q += ` OFFSET $${params.length}`;
-
-      const r = await db.pool.query(q, params);
-
-      const summary = await db.pool.query(
-        `SELECT action, status, COUNT(*)::int AS cnt,
-                COALESCE(SUM(amount),0)::float AS total
-           FROM charge_audit
-          WHERE ${userFilter != null ? 'user_id = $1' : 'TRUE'}
-          GROUP BY action, status`,
-        userFilter != null ? [userFilter] : []
-      );
-
-      res.json({
-        transactions: r.rows,
-        count: r.rows.length,
-        summary: summary.rows,
-      });
+      if (!deps.providerRegistry) throw Object.assign(new Error('Provider registry unavailable'), { statusCode: 503 });
+      const provider = await deps.providerRegistry.create(req.body || {});
+      res.status(201).json({ provider });
     } catch (e) {
-      console.error('[CHARGE-HISTORY]', e.message);
-      res.status(500).json({ error: e.message });
+      res.status(e.statusCode || 400).json({ error: e.code === 'VAULT_KEY_MISSING'
+        ? 'Provider sırlarını saklamak için sunucuda PROCESSOR_VAULT_KEY ayarlayın.'
+        : e.message || 'Provider eklenemedi.' });
+    }
+  });
+
+  router.put('/admin/providers/:key', authMiddleware, async (req, res) => {
+    if (!adminOnly(req, res)) return;
+    try {
+      const provider = await deps.providerRegistry.update(req.params.key, req.body || {});
+      res.json({ provider });
+    } catch (e) {
+      res.status(e.statusCode || 400).json({ error: e.code === 'VAULT_KEY_MISSING'
+        ? 'Provider sırlarını saklamak için sunucuda PROCESSOR_VAULT_KEY ayarlayın.'
+        : e.message || 'Provider güncellenemedi.' });
+    }
+  });
+
+  router.put('/admin/providers/:key/status', authMiddleware, async (req, res) => {
+    if (!adminOnly(req, res)) return;
+    try {
+      const result = await deps.providerRegistry.setEnabled(req.params.key, req.body?.enabled);
+      res.json(result);
+    } catch (e) {
+      res.status(e.statusCode || 400).json({ error: e.message || 'Provider durumu değiştirilemedi.' });
+    }
+  });
+
+  router.put('/admin/providers/:key/policy', authMiddleware, async (req, res) => {
+    if (!adminOnly(req, res)) return;
+    try {
+      const result = await deps.providerRegistry.setPolicy(req.params.key, req.body || {});
+      res.json(result);
+    } catch (e) { res.status(e.statusCode || 400).json({ error: e.message || 'Provider ayarı kaydedilemedi.' }); }
+  });
+
+  router.delete('/admin/providers/:key', authMiddleware, async (req, res) => {
+    if (!adminOnly(req, res)) return;
+    try {
+      await deps.providerRegistry.remove(req.params.key);
+      res.json({ success: true });
+    } catch (e) {
+      res.status(e.statusCode || 400).json({ error: e.message || 'Provider silinemedi.' });
+    }
+  });
+
+  router.get('/charge/providers', authMiddleware, async (req, res) => {
+    try {
+      res.set('Cache-Control', 'no-store');
+      const isAdmin = req.user?.role === 'admin';
+      await deps.providerRegistry?.ensureLoaded();
+      const rows = await deps.providerRegistry?.list() || [];
+      // Keep the existing checker selector's provider family and capability contract.
+      // POS and hosted-payment catalogs are exposed through their own endpoints.
+      const all = rows.filter((p) => CHARGE_PROVIDER_TYPES.has(p.type)).map((p) => ({
+        key: p.key, label: `${TYPE_LABEL[p.type] || p.type} · ${p.name}${p.currency ? ` (${p.currency})` : ''}`,
+        type: p.type, currency: p.currency, enabled: p.enabled && p.available,
+        available: p.available, priority: p.priority, operations: p.operations,
+        operationPriorities: p.operationPriorities || {},
+        capabilities: {
+          sale: p.capabilities.sale === true,
+          preauth: p.capabilities.preAuth === true || p.capabilities.preAuthorization === true,
+          capture: p.capabilities.capture === true,
+          void: p.capabilities.void === true,
+          refund: p.capabilities.refund === true,
+          zeroAuth: false,
+        },
+        modalOperations: (() => {
+          const runtime = deps.providers?.[p.key];
+          const supported = [];
+          // Only provider-issued tokens are accepted here. Raw-card verification
+          // adapters are deliberately excluded from the payment selector.
+          if (typeof runtime?.sale === 'function') supported.push('sale');
+          if (typeof runtime?.preAuth === 'function' || typeof runtime?.preauth === 'function') supported.push('preauth');
+          return supported;
+        })(),
+      }));
+      // Transaction selectors only receive processors that can run now.
+      // Admins can still inspect and activate disabled entries via /admin/providers.
+      const providers = all.filter((p) => p.enabled && p.available);
+      res.json({ providers, isAdmin });
+    } catch (e) {
+      console.error('[charge/providers]', e);
+      res.status(500).json({ error: 'Provider listesi alınamadı' });
+    }
+  });
+
+  router.put('/admin/charge-providers', authMiddleware, async (req, res) => {
+    if (req.user?.role !== 'admin') return res.status(403).json({ error: 'Admin gerekli' });
+    try {
+      const { overrides } = req.body || {};
+      if (!overrides || typeof overrides !== 'object') {
+        return res.status(400).json({ error: 'overrides objesi gerekli' });
+      }
+      await deps.providerRegistry?.ensureLoaded();
+      const availableKeys = new Set((await deps.providerRegistry.list()).map((p) => p.key));
+      for (const [key, enabled] of Object.entries(overrides)) {
+        if (typeof enabled !== 'boolean' || !availableKeys.has(key)) {
+          return res.status(400).json({ error: `Provider etkin değil veya ayar geçersiz: ${key}` });
+        }
+      }
+      for (const [key, enabled] of Object.entries(overrides)) await deps.providerRegistry.setEnabled(key, enabled);
+      res.json({ success: true, overrides });
+    } catch (e) {
+      console.error('[admin/charge-providers]', e);
+      res.status(500).json({ error: 'Kaydedilemedi' });
     }
   });
 

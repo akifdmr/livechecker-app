@@ -2,13 +2,13 @@ import { api } from './client';
 
 export const adminApi = {
   stats: async () => {
-    const { data } = await api.get('/admin/stats');
+    const { data } = await api.get('/admin/user-stats');
     return data;
   },
   users: async () => {
-    const pageSize = 2000;
+    const pageSize = 500;
     const { data: firstPage } = await api.get('/admin/users', { params: { limit: pageSize, offset: 0 } });
-    const users = [...firstPage.users];
+    const users = [...(firstPage.users || [])];
     for (let offset = pageSize; offset < firstPage.total; offset += pageSize) {
       const { data } = await api.get('/admin/users', { params: { limit: pageSize, offset } });
       users.push(...data.users);
@@ -39,16 +39,22 @@ export const adminApi = {
   settings: async () => (await api.get('/admin/settings')).data.settings,
   saveSettings: async (settings: Record<string, unknown>) =>
     (await api.put('/admin/settings', { settings })).data.settings,
-  providers: async () => (await api.get('/admin/providers')).data,
+  providers: async () => (await api.get('/pos/providers')).data,
   setDefaultProvider: async (key: string) =>
-    (await api.put(`/admin/providers/${encodeURIComponent(key)}`, { isDefault: true })).data,
+    (await api.put('/admin/settings', { settings: { default_provider: key } })).data,
   grantCredits: async (input: { userId: number; amount: number; note?: string; idempotencyKey: string }) =>
     (await api.post('/admin/credits', input)).data,
   creditLedger: async (params: Record<string, unknown> = {}) =>
     (await api.get('/admin/credits/ledger', { params })).data,
   creditRequests: async () => (await api.get('/admin/credit-requests')).data.requests || [],
-  resolveCreditRequest: async (id: number, decision: 'approve' | 'reject', amount?: number) =>
-    (await api.post(`/admin/credit-requests/${id}/resolve`, { decision, amount })).data,
+  resolveCreditRequest: async (id: number, decision: 'approve' | 'reject', details: { approvedAmount?: number; adminNote?: string } = {}) =>
+    (await api.post(`/admin/credit-requests/${id}/resolve`, { decision, ...details })).data,
+  updateCreditRequest: async (id: number, requestedAmount: number, message: string) =>
+    (await api.patch(`/admin/credit-requests/${id}`, { requestedAmount, message })).data.request,
+  userActionBans: async (id: number) =>
+    (await api.get(`/admin/users/${id}/action-bans`)).data,
+  setUserActionBans: async (id: number, actionKeys: string[], reason: string) =>
+    (await api.put(`/admin/users/${id}/action-bans`, { actionKeys, reason })).data,
 };
 
 export const binHistoryApi = {

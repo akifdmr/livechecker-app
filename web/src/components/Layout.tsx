@@ -1,11 +1,12 @@
-import { useEffect } from 'react';
+import { useEffect, useState } from 'react';
 import { NavLink, Outlet, useNavigate } from 'react-router-dom';
-import { authApi } from '../api';
+import { api, authApi } from '../api';
 import { useAuthStore } from '../stores/authStore';
 
 const userLinks = [
   { to: '/dashboard', label: 'Dashboard' },
   { to: '/profile', label: 'Hesabım' },
+  { to: '/credits', label: 'Kredi yükle' },
   { to: '/ledger', label: 'Kredi defterim' },
   { to: '/messages', label: 'Mesajlar' },
   { to: '/cards', label: 'Kartlar' },
@@ -19,6 +20,7 @@ const userLinks = [
 
 const checkerLinks = [
   { to: '/profile', label: 'Hesabım' },
+  { to: '/credits', label: 'Kredi yükle' },
   { to: '/messages', label: 'Mesajlar' },
   { to: '/subscriptions', label: 'Abonelik check' },
   { to: '/bin', label: 'BIN Check' },
@@ -32,6 +34,7 @@ const adminLinks = [
     children: [
       { to: '/admin', label: '📊 Sistem İstatistikleri' },
       { to: '/admin/users', label: '👥 Kullanıcılar' },
+      { to: '/admin/charge-providers', label: '🎛️ Charge Provider Yönetimi' },  // ⭐ EKLE
       { to: '/admin/payments', label: '💳 Ödeme ayarları & krediler' },
       { to: '/provider-selection', label: '🎛️ Varsayılan POS Provider' },
       { to: '/roles', label: '🛡️ Roller & Aksiyonlar' },
@@ -43,19 +46,21 @@ const adminLinks = [
   },
 ];
 
-const providerLinks = [
+type ProviderNavChild = { to: string; label: string; permission?: string; adminOnly?: boolean };
+
+const providerLinks: Array<{ label: string; isDropdown: boolean; children: ProviderNavChild[] }> = [
   {
     label: '💳 Provider İşlemleri',
     isDropdown: true,
     children: [
-      { to: '/pos', label: '💳 Multi-Provider POS' },
-      { to: '/enrollments', label: '🔗 Card Enrollments' },
-      { to: '/provisions', label: '🔒 Provizyonlar' },
-      { to: '/transactions', label: '📋 İşlem Geçmişi' },
-      { to: '/analytics/routing', label: '📊 BIN Analiz' },   // ⭐ YENİ
-      { to: '/processor-routing', label: '⚙️ Processor Routing' },
-      { to: '/providers/summary', label: '📈 Provider Özet' },
-      { to: '/providers/transactions', label: '🔧 Void/Capture/Refund' },
+      { to: '/pos', label: '💳 Multi-Provider POS', permission: 'payments.sale' },
+      { to: '/enrollments', label: '🔗 Enrollments & Başvurular', permission: 'enrollments.view' },
+      { to: '/provisions', label: '🔒 Provizyonlar', permission: 'payments.view' },
+      { to: '/transactions', label: '📋 İşlem Geçmişi', adminOnly: true },
+      { to: '/analytics/routing', label: '📊 BIN Analiz', adminOnly: true },
+      { to: '/processor-routing', label: '⚙️ Processor Routing', adminOnly: true },
+      { to: '/providers/summary', label: '📈 Provider Özet', adminOnly: true },
+      { to: '/providers/transactions', label: '🔧 Void/Capture/Refund', adminOnly: true },
     ],
   },
 ];
@@ -63,15 +68,13 @@ const providerLinks = [
 export default function Layout() {
   const navigate = useNavigate();
   const { user, token, isAdmin, hasPermission, logout, updateUser } = useAuthStore();
+  const [unreadMessages, setUnreadMessages] = useState(0);
+  const [actionBans, setActionBans] = useState<{ action_key: string; reason?: string | null }[]>([]);
   const baseUserLinks = user?.role === 'admin'
-    ? userLinks
+    ? userLinks.filter((link) => !['/credits', '/ledger'].includes(link.to))
     : Number(user?.credits || 0) <= 0
-      ? userLinks.filter((link) => ['/dashboard', '/profile', '/ledger', '/messages'].includes(link.to))
+      ? userLinks.filter((link) => ['/dashboard', '/profile', '/credits', '/ledger', '/messages'].includes(link.to))
       : user?.role === 'checker' ? checkerLinks : userLinks;
-  const visibleUserLinks = hasPermission('payments.sale')
-    ? [...baseUserLinks, { to: '/stripe-checkout', label: 'Stripe Checkout' }]
-    : baseUserLinks;
-
   useEffect(() => {
     if (!token) return;
     let active = true;
@@ -86,6 +89,35 @@ export default function Layout() {
     return () => { active = false; window.clearInterval(timer); };
   }, [token, updateUser]);
 
+  useEffect(() => {
+    if (!token) { setUnreadMessages(0); return; }
+    let active = true;
+    const refreshUnread = async () => {
+      try {
+        const { data } = await api.get('/messages/unread-count');
+        if (active) setUnreadMessages(Number(data.unreadCount) || 0);
+      } catch { /* Message badge is best-effort while the API reconnects. */ }
+    };
+    refreshUnread();
+    const timer = window.setInterval(refreshUnread, 15000);
+    return () => { active = false; window.clearInterval(timer); };
+  }, [token]);
+
+  useEffect(() => {
+    if (!token || user?.role === 'admin') { setActionBans([]); return; }
+    let active = true;
+    const refreshBans = async () => {
+      try {
+        const { data } = await api.get('/auth/action-bans');
+        if (active) setActionBans(data.bans || []);
+      } catch { /* retain the last action restrictions during reconnects */ }
+    };
+    void refreshBans();
+    const timer = window.setInterval(refreshBans, 5000);
+    window.addEventListener('focus', refreshBans);
+    return () => { active = false; window.clearInterval(timer); window.removeEventListener('focus', refreshBans); };
+  }, [token, user?.role]);
+
   function handleLogout() {
     if (token === 'cookie-session') void authApi.logout().catch(() => {});
     logout();
@@ -98,6 +130,22 @@ export default function Layout() {
         ? 'bg-accent/15 text-accent'
         : 'text-gray-400 hover:bg-white/5 hover:text-white'
     }`;
+
+  const visibleUserLinks = hasPermission('payments.sale')
+    ? [...baseUserLinks, { to: '/stripe-checkout', label: 'Stripe Checkout' }]
+    : baseUserLinks;
+  const finalUserLinks = visibleUserLinks.map((link) => link.to === '/messages' && isAdmin()
+    ? { ...link, to: '/admin/messages' }
+    : link);
+  const visibleProviderLinks = providerLinks.map((group) => ({
+    ...group,
+    children: group.children.filter((child) => isAdmin()
+      || (!child.adminOnly && (!child.permission || hasPermission(child.permission)))),
+  })).filter((group) => group.children.length > 0);
+  const canSeeProviderArea = isAdmin()
+    || hasPermission('payments.view')
+    || hasPermission('payments.sale')
+    || hasPermission('enrollments.view');
 
   return (
     <div className="min-h-screen bg-[#090b10] text-white md:flex">
@@ -112,20 +160,25 @@ export default function Layout() {
         </div>
 
         <nav className="grid grid-cols-2 gap-1 sm:grid-cols-3 md:block md:space-y-1">
-          {visibleUserLinks.map((link) => (
+          {finalUserLinks.map((link) => (
             <NavLink key={link.to} to={link.to} className={linkClass}>
-              {link.label}
+              {link.to === '/messages' || link.to === '/admin/messages' ? (
+                <span className="flex items-center justify-between gap-2">
+                  <span className="flex items-center gap-2"><svg aria-hidden="true" viewBox="0 0 24 24" className="h-4 w-4 fill-none stroke-current" strokeWidth="1.8"><path strokeLinecap="round" strokeLinejoin="round" d="M7 8h10M7 12h6m-8 8 3.2-3H18a3 3 0 0 0 3-3V6a3 3 0 0 0-3-3H6a3 3 0 0 0-3 3v10a3 3 0 0 0 2 2.8V20Z" /></svg>{link.label}</span>
+                  {unreadMessages > 0 && <span aria-label={`${unreadMessages} okunmamış mesaj`} className="min-w-5 rounded-full bg-red-500 px-1.5 py-0.5 text-center text-[10px] font-bold text-white">{unreadMessages > 99 ? '99+' : unreadMessages}</span>}
+                </span>
+              ) : link.label}
             </NavLink>
           ))}
         </nav>
 
-        {(isAdmin() || hasPermission('payments.view')) && (
+        {canSeeProviderArea && (
           <>
             <p className="mb-2 mt-5 px-3 text-[10px] font-bold uppercase tracking-widest text-gray-600">
               Finans
             </p>
             <nav className="grid grid-cols-2 gap-1 sm:grid-cols-3 md:block md:space-y-1">
-              {providerLinks.map((link) => (
+              {visibleProviderLinks.map((link) => (
                 <div key={link.label}>
                   <p className="px-3 py-2 text-sm font-semibold text-gray-300">
                     {link.label}
@@ -169,6 +222,10 @@ export default function Layout() {
       </aside>
 
       <main className="flex-1 min-w-0 p-4 sm:p-6 lg:p-8">
+        {actionBans.length > 0 && <section role="status" className="mb-4 rounded-lg border border-amber-400/30 bg-amber-500/10 p-3">
+          <div className="text-sm font-semibold text-amber-200">Hesabınızda işlem kısıtları var</div>
+          <div className="mt-1 flex flex-wrap gap-2">{actionBans.map((ban) => <span key={ban.action_key} className="rounded bg-black/20 px-2 py-1 text-xs text-amber-100">{ban.action_key}{ban.reason ? ` · ${ban.reason}` : ''}</span>)}</div>
+        </section>}
         <Outlet />
       </main>
     </div>

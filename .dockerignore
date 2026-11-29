@@ -15,7 +15,9 @@ node_modules
 .env.*
 **/.env
 **/.env.*
-api/datas/*.txt
+api/datas/**
+api/data/**
+!api/data/routing_banks.csv
 api/agent-run
 api/agent-flow*.sh
 

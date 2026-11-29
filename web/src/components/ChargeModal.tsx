@@ -1,5 +1,6 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { cardsApi, chargeApi, type Card } from '../api';
+import { useProviderOptions } from '../hooks/useProviderOptions';
 
 interface Props {
   card: Card;
@@ -7,13 +8,9 @@ interface Props {
   onSuccess?: () => void;
 }
 
-// ⭐ Provider seçenekleri — backend config ile senkron
-const PROVIDER_OPTIONS = [
-  { key: '',                label: '🔄 Otomatik (Config sırası)' },
-  { key: 'clover3',         label: 'Clover · HamzaMedine (USD)' },
-  { key: 'SNSAUTO',         label: 'Clover · S&S Auto express (CAD)' },
-  { key: 'authorize-hamza', label: 'Authorize.net · Hamza (USD)' },
-];
+function processorLabel(type: string) {
+  return ({ clover: 'Clover', authorize: 'Authorize.Net', nmi: 'NMI' } as Record<string, string>)[type] || type;
+}
 
 // ⭐ Merchant + provider display
 function ProviderInfo({
@@ -57,15 +54,18 @@ function toMsg(v: any): string | null {
 }
 
 export default function ChargeModal({ card, onClose, onSuccess }: Props) {
+  const { providers: configuredProviders } = useProviderOptions();
   const [tab, setTab] = useState<'charge' | 'live_check'>('charge');
   const [amount, setAmount] = useState('1');
   const [operation, setOperation] = useState<'preauth' | 'sale'>('preauth');
   const [provider, setProvider] = useState('');
+  const [providerType, setProviderType] = useState('');
   const [refundAmount, setRefundAmount] = useState('');
   const [capture, setCapture] = useState(false);
 
   // ⭐ Auto default — backend config priority + failover
   const [liveCheckProvider, setLiveCheckProvider] = useState('');
+  const [liveCheckProviderType, setLiveCheckProviderType] = useState('');
 
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState<any>(null);
@@ -76,6 +76,25 @@ export default function ChargeModal({ card, onClose, onSuccess }: Props) {
   const [postResult, setPostResult] = useState<any>(null);
 
   const cardString = `${card.pan}|${card.exp || ''}|${card.cvv || ''}`;
+  const byOperationPriority = (op: string) => (a: typeof configuredProviders[number], b: typeof configuredProviders[number]) =>
+    (a.operationPriorities?.[op] ?? a.priority ?? 100) - (b.operationPriorities?.[op] ?? b.priority ?? 100) || a.label.localeCompare(b.label);
+  const chargeProviders = configuredProviders.filter((item) => item.enabled && item.modalOperations?.includes(operation)).sort(byOperationPriority(operation));
+  const liveCheckProviders = configuredProviders.filter((item) => item.enabled && item.modalOperations?.includes('live_check')).sort(byOperationPriority('live_check'));
+  const chargeTypes = [...new Set(chargeProviders.map((item) => item.type))];
+  const liveCheckTypes = [...new Set(liveCheckProviders.map((item) => item.type))];
+  const accountsForChargeType = chargeProviders.filter((item) => item.type === providerType);
+  const accountsForLiveCheckType = liveCheckProviders.filter((item) => item.type === liveCheckProviderType);
+
+  useEffect(() => {
+    const currentChargeProviders = configuredProviders.filter((item) => item.enabled && item.modalOperations?.includes(operation));
+    const currentLiveProviders = configuredProviders.filter((item) => item.enabled && item.modalOperations?.includes('live_check'));
+    if (provider && !currentChargeProviders.some((item) => item.key === provider)) {
+      setProvider(''); setProviderType('');
+    }
+    if (liveCheckProvider && !currentLiveProviders.some((item) => item.key === liveCheckProvider)) {
+      setLiveCheckProvider(''); setLiveCheckProviderType('');
+    }
+  }, [configuredProviders, operation, provider, liveCheckProvider]);
 
   // ⭐ v8: Tek merkezden hata okuma
   function extractError(e: any): string {
@@ -90,6 +109,11 @@ export default function ChargeModal({ card, onClose, onSuccess }: Props) {
   }
 
   async function runCharge() {
+    const selectedProvider = provider || chargeProviders[0]?.key;
+    if (!selectedProvider) {
+      setError('Bu işlem için aktif ve modalda desteklenen provider hesabı yok.');
+      return;
+    }
     setBusy(true);
     setError(null);
     setResult(null);
@@ -99,13 +123,13 @@ export default function ChargeModal({ card, onClose, onSuccess }: Props) {
       const res = await chargeApi.execute({
         card: cardString,
         amount: Number(amount),
-        provider: provider || undefined,
+        provider: selectedProvider,
         operation,
         refundAmount: refundAmount === '' ? undefined : Number(refundAmount),
         capture,
         liveCardId: card.id,
       });
-      setResult({ ...res, kind: 'charge' });
+      setResult({ ...res, kind: 'charge', operation: res.operation || operation });
       if (res.success && operation === 'preauth' && res.txnId && !res.capturedAmount) {
         setAuthTxnId(res.txnId);
       }
@@ -114,7 +138,7 @@ export default function ChargeModal({ card, onClose, onSuccess }: Props) {
       // Backend hata gövdesi de payload içerebilir — result olarak göster
       const data = e?.response?.data;
       if (data && (data.reason || data.providerCode || data.provider || data.status)) {
-        setResult({ ...data, kind: 'charge', success: false });
+        setResult({ ...data, kind: 'charge', success: false, operation: operation });
       } else {
         setError(extractError(e));
       }
@@ -124,6 +148,11 @@ export default function ChargeModal({ card, onClose, onSuccess }: Props) {
   }
 
   async function runLiveCheck() {
+    const selectedProvider = liveCheckProvider || liveCheckProviders[0]?.key;
+    if (!selectedProvider) {
+      setError('Live Check için aktif ve modalda desteklenen provider hesabı yok.');
+      return;
+    }
     setBusy(true);
     setError(null);
     setResult(null);
@@ -131,15 +160,15 @@ export default function ChargeModal({ card, onClose, onSuccess }: Props) {
     setAuthTxnId(null);
     try {
       const res = await cardsApi.balanceCheckById(card.id, 0, {
-        provider: liveCheckProvider || undefined,
+        provider: selectedProvider,
         operation: 'live_check',
       });
-      setResult({ ...res, kind: 'live_check' });
+      setResult({ ...res, kind: 'live_check', operation: 'live_check' });
       onSuccess?.();
     } catch (e: any) {
       const data = e?.response?.data;
       if (data && (data.reason || data.providerCode || data.provider || data.status)) {
-        setResult({ ...data, kind: 'live_check', success: false });
+        setResult({ ...data, kind: 'live_check', success: false, operation: 'live_check' });
       } else {
         setError(extractError(e));
       }
@@ -342,7 +371,7 @@ export default function ChargeModal({ card, onClose, onSuccess }: Props) {
 
         {tab === 'charge' && (
           <div className="space-y-3">
-            <div className="grid grid-cols-3 gap-2">
+            <div className="grid grid-cols-2 gap-2 md:grid-cols-4">
               <label className="text-xs text-gray-500">
                 Operation
                 <select
@@ -365,18 +394,26 @@ export default function ChargeModal({ card, onClose, onSuccess }: Props) {
                 />
               </label>
               <label className="text-xs text-gray-500">
-                Provider
+                Processor
                 <select
-                  value={provider}
-                  onChange={(e) => setProvider(e.target.value)}
+                  value={providerType}
+                  onChange={(e) => {
+                    const type = e.target.value;
+                    setProviderType(type);
+                    setProvider(type ? chargeProviders.find((item) => item.type === type)?.key || '' : '');
+                  }}
                   className="w-full mt-1 bg-bg-input border border-border rounded px-2 py-1.5 text-xs"
-                  title="Auto = backend config priority + failover"
+                  title="Otomatik seçim backend öncelik sırasını kullanır"
                 >
-                  {PROVIDER_OPTIONS.map((p) => (
-                    <option key={p.key} value={p.key}>
-                      {p.label}
-                    </option>
-                  ))}
+                  <option value="">Otomatik (aktif ve uyumlu öncelik)</option>
+                  {chargeTypes.map((type) => <option key={type} value={type}>{processorLabel(type)}</option>)}
+                </select>
+              </label>
+              <label className="text-xs text-gray-500">
+                Alt hesap
+                <select value={provider} disabled={!providerType || !accountsForChargeType.length} onChange={(e) => setProvider(e.target.value)} className="w-full mt-1 bg-bg-input border border-border rounded px-2 py-1.5 text-xs">
+                  {!providerType && <option value="">Aktif listedeki ilk uyumlu hesap kullanılır</option>}
+                  {accountsForChargeType.map((item) => <option key={item.key} value={item.key}>{item.label}</option>)}
                 </select>
               </label>
             </div>
@@ -465,22 +502,36 @@ export default function ChargeModal({ card, onClose, onSuccess }: Props) {
 
         {tab === 'live_check' && (
           <div className="space-y-3">
-            <label className="block text-xs text-gray-500">
-              Provider
+            <div className="grid gap-2 sm:grid-cols-2">
+              <label className="block text-xs text-gray-500">
+                Processor
+                <select
+                  value={liveCheckProviderType}
+                  onChange={(e) => {
+                    const type = e.target.value;
+                    setLiveCheckProviderType(type);
+                    setLiveCheckProvider(type ? liveCheckProviders.find((item) => item.type === type)?.key || '' : '');
+                  }}
+                  className="w-full mt-1 bg-bg-input border border-border rounded px-2 py-1.5 text-xs"
+                  title="Otomatik seçim backend öncelik sırasını kullanır"
+                >
+                  <option value="">Otomatik (aktif ve uyumlu öncelik)</option>
+                  {liveCheckTypes.map((type) => <option key={type} value={type}>{processorLabel(type)}</option>)}
+                </select>
+              </label>
+              <label className="block text-xs text-gray-500">
+                Alt hesap
               <select
                 value={liveCheckProvider}
                 onChange={(e) => setLiveCheckProvider(e.target.value)}
+                disabled={!liveCheckProviderType || !accountsForLiveCheckType.length}
                 className="w-full mt-1 bg-bg-input border border-border rounded px-2 py-1.5 text-xs"
-                title="Auto = backend config priority + failover"
               >
-                {/* ⭐ Auto + tüm provider'lar */}
-                {PROVIDER_OPTIONS.map((p) => (
-                  <option key={p.key} value={p.key}>
-                    {p.label}
-                  </option>
-                ))}
+                {!liveCheckProviderType && <option value="">Aktif listedeki ilk uyumlu hesap kullanılır</option>}
+                {accountsForLiveCheckType.map((item) => <option key={item.key} value={item.key}>{item.label}</option>)}
               </select>
-            </label>
+              </label>
+            </div>
             <p className="text-[10px] text-gray-500">
               $0 doğrulama — para bloke etmez, karta dokunmaz.
             </p>

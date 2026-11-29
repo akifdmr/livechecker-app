@@ -1,8 +1,30 @@
 // ============================================================
-// CLOVER PROVIDER — v13
-// - verify(): $0 yoksa $1.2 + void fallback (_verifyWithFallback)
+// apps/api/providers/CloverProvider.js — v17.1
+//
+// v17 → v17.1 değişiklikler:
+//  ⭐ FIX: _chargeWithEcomRetry — retry koşulu sadece /ecomind/i (statusCode 400 ile sınırlı)
+//  ⭐ FIX: verify() — options normalizasyonu netleştirildi, fallbackToAuth doğru okunuyor
+//  ⭐ DIAG: ProxyAgent oluşturma hatası syscall bilgisiyle loglanıyor
+//  ⭐ DIAG: _safeFetch içindeki ENOSYS hataları [CLOVER-...-ENOSYS] olarak işaretleniyor
 // ============================================================
 const BaseProvider = require('../core/BaseProvider');
+
+let ProxyAgent = null;
+try {
+  ({
+    ProxyAgent
+  } = require('undici'));
+} catch (_) {}
+
+const TOKEN_REGEX = /^clv_[A-Za-z0-9]+$/;
+
+// FALLBACK tetikleyen sebepler — sadece "belki LIVE" durumları
+const FALLBACK_REASONS = new Set([
+  'do_not_honor',
+  'zero_auth_unsupported',
+  'invalid_payment_method',
+  'invalid_amount',
+]);
 
 class CloverProvider extends BaseProvider {
   constructor(key, config) {
@@ -11,24 +33,90 @@ class CloverProvider extends BaseProvider {
       key = 'clover3';
     }
     super(key, config);
-    this.config = config;
+    this.config = config || {};
 
-    for (const field of ['publicKey', 'privateKey']) {
-      const v = String(config[field] || '').trim();
-      if (v && !/^[0-9a-fA-F-]{36}$/.test(v)) {
-        console.warn(
-          `[CLOVER-INIT][${this.key}] ⚠ ${field} UUID formatında değil: ` +
-          `${v.slice(0, 8)}... (${v.length} karakter)`
+    if (!this.config.chargeUrl) {
+      console.warn(`[CLOVER-INIT][${this.key}] ⚠ chargeUrl eksik`);
+    }
+    if (!this.config.tokenUrl) {
+      this.config.tokenUrl = 'https://token.clover.com/v1/tokens';
+    }
+    if (!this.config.publicKey) {
+      console.warn(`[CLOVER-INIT][${this.key}] ⚠ publicKey eksik — tokenize çalışmayacak`);
+    }
+
+    this.staticProxy = String(
+      this.config.staticProxy ||
+      this.config.proxy ||
+      process.env.CLOVER_STATIC_PROXY ||
+      ''
+    ).trim() || null;
+
+    this.staticForwardedFor = String(
+      this.config.forwardedFor ||
+      process.env.CLOVER_FORWARDED_FOR ||
+      ''
+    ).trim() || null;
+
+    this.proxyDispatcher = null;
+    if (this.staticProxy) {
+      if (!ProxyAgent) {
+        console.warn(`[CLOVER-INIT][${this.key}] ⚠ undici yüklü değil`);
+      } else {
+        try {
+          this.proxyDispatcher = new ProxyAgent(this.staticProxy);
+          console.log(
+            `[CLOVER-INIT][${this.key}] ✅ Static proxy: ${this.staticProxy.replace(/\/\/[^@]+@/, '//***@')}`
+          );
+        } catch (e) {
+          // ⭐ DIAG: ENOSYS detayı
+          console.error(
+            `[CLOVER-INIT][${this.key}] ❌ ProxyAgent: ${e.message}`, {
+              code: e.code,
+              syscall: e.syscall,
+              errno: e.errno
+            }
+          );
+        }
+      }
+    } else {
+      console.log(`[CLOVER-INIT][${this.key}] ℹ️  Proxy YOK — direct`);
+    }
+
+    console.log(
+      `[CLOVER-INIT][${this.key}] tokenUrl=${this.config.tokenUrl} ` +
+      `chargeUrl=${this.config.chargeUrl} ` +
+      `publicKey=${String(this.config.publicKey || '').slice(0, 8)}…`
+    );
+  }
+
+  // ============================================================
+  _safeFetch(url, opts = {}) {
+    const call = this.proxyDispatcher ?
+      fetch(url, {
+        ...opts,
+        dispatcher: this.proxyDispatcher
+      }) :
+      fetch(url, opts);
+
+    // ⭐ DIAG: ENOSYS hatasını zenginleştir
+    return call.catch((e) => {
+      if (e && (e.code === 'ENOSYS' || /function not implemented/i.test(String(e.message || '')))) {
+        console.error(
+          `[CLOVER-${this.key}-ENOSYS] Function not implemented\n` +
+          `   url: ${url}\n` +
+          `   code: ${e.code}\n` +
+          `   syscall: ${e.syscall || 'N/A'}\n` +
+          `   errno: ${e.errno || 'N/A'}\n` +
+          `   → Konteyner seccomp/kernel kısıtlaması; kod fix değil.`
         );
       }
-    }
+      throw e;
+    });
+  }
 
-    if (!config.tokenUrl || !config.chargeUrl) {
-      console.warn(
-        `[CLOVER-INIT][${this.key}] ⚠ tokenUrl veya chargeUrl eksik — ` +
-        `provider çalışmayacak`
-      );
-    }
+  _forwardedFor() {
+    return this.staticForwardedFor || '127.0.0.1';
   }
 
   _p(tag) {
@@ -61,616 +149,263 @@ class CloverProvider extends BaseProvider {
       const yearPart = parts[1] || '';
       expYear = yearPart.length === 2 ? 2000 + Number(yearPart) : Number(yearPart);
     }
-    return { expMonth, expYear };
+    return {
+      expMonth,
+      expYear
+    };
   }
 
   _validateCard(card) {
-    const cleanPan = card.pan ? String(card.pan).replace(/\D/g, '') : '';
-
+    const cleanPan = card && card.pan ? String(card.pan).replace(/\D/g, '') : '';
     if (!cleanPan || cleanPan.length < 12 || cleanPan.length > 19) {
-      return { ok: false, reason: 'invalid_pan', raw: { message: 'Invalid PAN length' } };
+      return {
+        ok: false,
+        reason: 'invalid_pan',
+        raw: {
+          message: 'Invalid PAN length'
+        }
+      };
     }
     if (!/^\d+$/.test(cleanPan)) {
-      return { ok: false, reason: 'invalid_pan', raw: { message: 'PAN contains non-numeric characters' } };
-    }
-
-    const { expMonth, expYear } = this._parseExpiry(card);
-
-    if (!expMonth || expMonth < 1 || expMonth > 12) {
-      return { ok: false, reason: 'invalid_expiry', raw: { message: `Invalid expMonth: ${expMonth}` } };
-    }
-    if (!expYear || expYear < 2024 || expYear > 2099) {
-      return { ok: false, reason: 'invalid_expiry', raw: { message: `Invalid expYear: ${expYear}` } };
-    }
-
-    return { ok: true, pan: cleanPan, expMonth, expYear };
-  }
-
-  async preauth(card, amount, proxyStr = null) {
-    if (typeof card === 'string') {
-      return this.preAuth(card, amount, proxyStr);
-    }
-    return this._chargeWithCapture(card, amount, false, proxyStr, 'PREAUTH');
-  }
-
-  async preAuth(paymentMethodId, amount, proxyStr = null) {
-    return this._chargeWithToken(paymentMethodId, amount, false, proxyStr, 'POS-PREAUTH');
-  }
-
-  async sale(card, amount, proxyStr = null) {
-    if (typeof card === 'string') {
-      return this._chargeWithToken(card, amount, true, proxyStr, 'POS-SALE');
-    }
-    return this._chargeWithCapture(card, amount, true, proxyStr, 'SALE');
-  }
-
-  async _chargeWithToken(paymentMethodId, amount, capture, proxyStr = null, tag = 'TOKEN') {
-    if (!/^clv_[A-Za-z0-9]+$/.test(String(paymentMethodId || ''))) {
       return {
-        success: false,
-        reason: 'invalid_payment_method',
-        message: 'Clover token gerekli (clv_...).',
+        ok: false,
+        reason: 'invalid_pan',
+        raw: {
+          message: 'PAN contains non-numeric'
+        }
       };
     }
-    const value = Number(amount);
-    if (!Number.isFinite(value) || value <= 0) {
-      return { success: false, reason: 'invalid_amount', message: 'Tutar pozitif olmalı.' };
+
+    const {
+      expMonth,
+      expYear
+    } = this._parseExpiry(card);
+    if (!expMonth || expMonth < 1 || expMonth > 12) {
+      return {
+        ok: false,
+        reason: 'invalid_expiry',
+        raw: {
+          message: `Invalid expMonth: ${expMonth}`
+        }
+      };
     }
-    return this._createCharge({
-      amountCents: Math.round(value * 100),
-      capture,
-      source: paymentMethodId,
-      tag,
-      proxyStr,
-    });
+    const yy = Number(expYear);
+    if (!yy || yy < 2024 || yy > 2099) {
+      return {
+        ok: false,
+        reason: 'invalid_expiry',
+        raw: {
+          message: `Invalid expYear: ${expYear}`
+        }
+      };
+    }
+    if (!card.cvv || !/^\d{3,4}$/.test(String(card.cvv))) {
+      return {
+        ok: false,
+        reason: 'invalid_cvv',
+        raw: {
+          message: 'Invalid CVV'
+        }
+      };
+    }
+
+    return {
+      ok: true,
+      pan: cleanPan,
+      expMonth,
+      expYear,
+      cvv: String(card.cvv)
+    };
   }
 
-  async _chargeWithCapture(card, amount, captureFlag, proxyStr = null, tag = 'CHARGE') {
+  _isToken(value) {
+    return typeof value === 'string' && TOKEN_REGEX.test(value);
+  }
+
+  // ============================================================
+  // TOKENİZASYON
+  // ============================================================
+  async _createToken(card) {
+    const {
+      config
+    } = this;
+
+    if (!config.publicKey) {
+      return {
+        success: false,
+        reason: 'provider_config_error',
+        message: 'Clover publicKey eksik (tokenize için gerekli)',
+      };
+    }
+
     const v = this._validateCard(card);
     if (!v.ok) {
-      console.error(`${this._p(tag)} ❌ Kart doğrulaması: ${v.reason}`);
-      return { success: false, reason: v.reason, raw: v.raw };
-    }
-    const { pan, expMonth, expYear } = v;
-
-    const amountCents = Math.round(Number(amount) * 100);
-    if (amountCents <= 0) {
-      return { success: false, reason: 'invalid_amount', message: 'Tutar sıfırdan büyük olmalı.' };
+      return {
+        success: false,
+        reason: v.reason,
+        message: v.raw && v.raw.message,
+        raw: v.raw,
+      };
     }
 
-    const currency = this.config.currency || 'USD';
+    const tokenUrl = config.tokenUrl || 'https://token.clover.com/v1/tokens';
+
     console.log(
-      `${this._p(tag)} $${amount} → ${amountCents} cent (capture=${captureFlag}, currency=${currency})`
+      `${this._p('TOKENIZE')} pan=${v.pan.slice(0, 6)}****${v.pan.slice(-4)} ` +
+      `exp=${v.expMonth}/${v.expYear}` +
+      (this.staticProxy ? ' | proxy' : ' | direct')
     );
 
+    let res;
+    try {
+      res = await this._safeFetch(tokenUrl, {
+        method: 'POST',
+        headers: {
+          accept: 'application/json',
+          'content-type': 'application/json',
+          apikey: config.publicKey,
+          'x-forwarded-for': this._forwardedFor(),
+        },
+        body: JSON.stringify({
+          card: {
+            number: v.pan,
+            exp_month: v.expMonth,
+            exp_year: Number(v.expYear),
+            cvv: v.cvv,
+          },
+        }),
+      });
+    } catch (err) {
+      console.error(`${this._p('TOKENIZE')} 💥 Fetch: ${err.message}`);
+      throw new Error(
+        `PROVIDER_ERROR: Clover tokenize fetch - ${this._safeStr(err.message, 'network')}`
+      );
+    }
+
+    const text = await res.text();
+    console.log(`${this._p('TOKENIZE')} HTTP ${res.status}`);
+
+    if (res.status === 401) {
+      throw new Error(`PROVIDER_ERROR: Clover tokenize 401 - publicKey geçersiz`);
+    }
+    if (res.status === 404) {
+      throw new Error(`PROVIDER_ERROR: Clover tokenize 404 - endpoint yok: ${tokenUrl}`);
+    }
+    if (res.status === 429) {
+      throw new Error(`PROVIDER_ERROR: Clover tokenize 429 - rate limit`);
+    }
+    if (res.status >= 500) {
+      throw new Error(`PROVIDER_ERROR: Clover tokenize ${res.status}`);
+    }
+
+    let data = {};
+    try {
+      data = text ? JSON.parse(text) : {};
+    } catch (_) {
+      throw new Error(`PROVIDER_ERROR: Clover tokenize parse - ${text.substring(0, 200)}`);
+    }
+
+    if (res.status === 400) {
+      const errCode = String((data.error && data.error.code) || '').toLowerCase();
+      const errMsg = this._safeStr((data.error && data.error.message) || data.message, null);
+      const msgLower = (errMsg || '').toLowerCase();
+
+      let reason = 'invalid_card';
+      if (errCode === 'expired_card' || /expired/i.test(msgLower)) reason = 'expired_card';
+      else if (errCode === 'invalid_card' || /invalid.*(card|pan|number)/i.test(msgLower)) reason = 'invalid_card_number';
+      else if (/cvv|cvc/i.test(msgLower)) reason = 'cvv_mismatch';
+      else if (/expiry|expiration/i.test(msgLower)) reason = 'invalid_expiry';
+
+      console.log(`${this._p('TOKENIZE')} 400 kart reddi: ${reason} (${errMsg})`);
+      return {
+        success: false,
+        reason,
+        message: errMsg,
+        raw: data
+      };
+    }
+
+    if (res.status === 402) {
+      const errMsg = this._safeStr((data.error && data.error.message) || data.message, null);
+      const msgLower = (errMsg || '').toLowerCase();
+      let reason = 'declined';
+      if (/insufficient/i.test(msgLower)) reason = 'insufficient_funds';
+      else if (/do not honor/i.test(msgLower)) reason = 'do_not_honor';
+      else if (/pick up|stolen/i.test(msgLower)) reason = 'pick_up_card';
+      else if (/expired/i.test(msgLower)) reason = 'expired_card';
+      return {
+        success: false,
+        reason,
+        message: errMsg,
+        raw: data
+      };
+    }
+
+    const token = data.id || data.token || data.source;
+    if (!token || !TOKEN_REGEX.test(String(token))) {
+      throw new Error(
+        `PROVIDER_ERROR: Clover tokenize geçerli clv_ token döndürmedi (aldı: ${this._safeStr(token, 'yok')})`
+      );
+    }
+
+    console.log(`${this._p('TOKENIZE')} ✅ token=${String(token).slice(0, 12)}…`);
+    return {
+      success: true,
+      token: String(token),
+      raw: data
+    };
+  }
+
+  async _resolveToken(cardOrToken) {
+    if (this._isToken(cardOrToken)) {
+      return {
+        success: true,
+        token: cardOrToken
+      };
+    }
+    return {
+      success: false,
+      reason: 'hosted_token_required',
+      message: 'Clover Hosted iFrame tarafından üretilmiş clv_ token gerekli.',
+    };
+  }
+
+  // ============================================================
+  // PUBLIC — preauth / sale
+  // ============================================================
+  async preauth(cardOrToken, amount, _proxyStr = null, extra = {}) {
+    const t = await this._resolveToken(cardOrToken);
+    if (!t.success) return t;
     return this._chargeWithEcomRetry({
-      cardData: { pan, expMonth, expYear, cvv: card.cvv },
-      amountCents,
-      capture: captureFlag === true,
-      tag,
-      proxyStr,
+      token: t.token,
+      amount,
+      capture: false,
+      tag: 'PREAUTH',
+      extra,
     });
   }
 
-  async _createToken(card, tag = 'TOKEN') {
-    const { config } = this;
-    const { pan, expMonth, expYear, cvv } = card;
-
-    const apiKey = config.publicKey || config.apiToken;
-
-    if (!apiKey) {
-      throw new Error(`PROVIDER_ERROR: Clover ${tag} - publicKey config'te yok`);
-    }
-
-    const expYear2 = String(expYear).slice(-2);
-    const expMonth2 = String(expMonth).padStart(2, '0');
-
-    const requestBody = {
-      card: {
-        number: String(pan),
-        exp_month: expMonth2,
-        exp_year: expYear2,
-        cvv: String(cvv || ''),
-      },
-      multipay: false,
-    };
-
-    console.log(
-      `${this._p(tag + '-TOKEN')} PAN: ${String(pan).slice(0, 6)}****${String(pan).slice(-4)}`
-    );
-    console.log(
-      `${this._p(tag + '-TOKEN')} apikey: ${String(apiKey).slice(0, 12)}... ` +
-      `(merchant=${config.merchantId || 'YOK'})`
-    );
-    console.log(`${this._p(tag + '-TOKEN')} URL: ${config.tokenUrl}`);
-
-    let tokenRes;
-    try {
-      tokenRes = await fetch(config.tokenUrl, {
-        method: 'POST',
-        headers: {
-          accept: 'application/json',
-          apikey: apiKey,
-          'content-type': 'application/json',
-        },
-        body: JSON.stringify(requestBody),
-      });
-    } catch (fetchErr) {
-      console.error(`${this._p(tag + '-TOKEN')} 💥 Fetch: ${fetchErr.message}`);
-      throw new Error(
-        `PROVIDER_ERROR: Clover ${tag} token fetch - ${this._safeStr(fetchErr.message, 'network')}`
-      );
-    }
-
-    const tokenText = await tokenRes.text();
-    console.log(`${this._p(tag + '-TOKEN')} HTTP ${tokenRes.status}`);
-
-    if (tokenRes.status === 401 || tokenRes.status === 403) {
-      console.error(
-        `${this._p(tag + '-TOKEN')} 🚨 ${tokenRes.status} UNAUTHORIZED\n` +
-        `   apikey: ${String(apiKey).slice(0, 12)}...\n` +
-        `   merchantId: ${config.merchantId || 'YOK'}\n` +
-        `   body: ${tokenText.substring(0, 300)}\n` +
-        `   → Clover dashboard'da publicKey'in geçerli olduğunu kontrol et`
-      );
-      throw new Error(
-        `PROVIDER_ERROR: Clover ${tag} token ${tokenRes.status} - key geçersiz (${tokenText.substring(0, 150)})`
-      );
-    }
-
-    if (tokenRes.status === 429) {
-      throw new Error(`PROVIDER_ERROR: Clover ${tag} token 429 - rate limit`);
-    }
-    if (tokenRes.status >= 500) {
-      throw new Error(`PROVIDER_ERROR: Clover ${tag} token ${tokenRes.status} - sunucu hatası`);
-    }
-    if (!tokenText || tokenText.trim() === '') {
-      throw new Error(`PROVIDER_ERROR: Clover ${tag} token boş (HTTP ${tokenRes.status})`);
-    }
-
-    let tokenData;
-    try {
-      tokenData = JSON.parse(tokenText);
-    } catch (_) {
-      console.error(`${this._p(tag + '-TOKEN')} Parse hatası: ${tokenText.substring(0, 300)}`);
-      throw new Error(`PROVIDER_ERROR: Clover ${tag} token parse`);
-    }
-
-    if (!tokenData.id) {
-      console.error(
-        `${this._p(tag + '-TOKEN')} Token yok: ${JSON.stringify(tokenData).substring(0, 300)}`
-      );
-
-      if (tokenData.error) {
-        const code = String(tokenData.error.code || '').toLowerCase();
-        const msg = String(tokenData.error.message || '').toLowerCase();
-        const safeMessage = this._safeStr(tokenData.error.message, null);
-
-        if (code === 'incorrect_number' || code === 'invalid_request') {
-          return { success: false, reason: 'invalid_pan', message: safeMessage || 'Geçersiz kart numarası', raw: tokenData };
-        }
-        if (code === 'incorrect_cvc') {
-          return { success: false, reason: 'cvv_mismatch', message: safeMessage || 'CVV hatalı', raw: tokenData };
-        }
-        if (code === 'expired_card') {
-          return { success: false, reason: 'expired_card', message: safeMessage || 'Kart süresi dolmuş', raw: tokenData };
-        }
-        if (code === 'invalid_expiry_month' || code === 'invalid_expiry_year') {
-          return { success: false, reason: 'invalid_expiry', message: safeMessage || 'Geçersiz son kullanma tarihi', raw: tokenData };
-        }
-        if (code === 'invalid_card_type') {
-          return { success: false, reason: 'invalid_card_type', message: safeMessage || 'Desteklenmeyen kart tipi', raw: tokenData };
-        }
-        if (code === 'missing') {
-          return { success: false, reason: 'token_failed', message: safeMessage || 'Eksik alan', raw: tokenData };
-        }
-        if (
-          msg.includes('api key') ||
-          msg.includes('authentication') ||
-          code === 'authentication_error' ||
-          code === 'unauthorized'
-        ) {
-          throw new Error(`PROVIDER_ERROR: Clover ${tag} token - ${safeMessage || 'auth'}`);
-        }
-      }
-
-      return {
-        success: false,
-        reason: 'token_failed',
-        message: this._safeStr(tokenData.error?.message || tokenData.message, 'Token oluşturulamadı'),
-        raw: tokenData,
-      };
-    }
-
-    return { success: true, tokenId: tokenData.id, raw: tokenData };
+  async preAuth(cardOrToken, amount, _proxyStr = null, extra = {}) {
+    return this.preauth(cardOrToken, amount, _proxyStr, extra);
   }
 
-  async _createCharge({ amountCents, capture, source, tag = 'CHARGE', ecomind, allowZero = false, proxyStr = null }) {
-    const { config } = this;
-
-    if (!allowZero && amountCents <= 0) {
-      return { success: false, reason: 'invalid_amount', message: 'Geçersiz tutar.' };
-    }
-
-    const clientIp = (typeof proxyStr === 'string' && proxyStr.trim())
-      ? proxyStr.trim()
-      : '127.0.0.1';
-
-    const currency = config.currency || 'USD';
-    const finalEcomind = ecomind || config.ecomind || 'moto';
-
-    const headers = {
-      accept: 'application/json',
-      Authorization: `Bearer ${config.privateKey}`,
-      'content-type': 'application/json',
-      'x-forwarded-for': clientIp,
-    };
-
-    console.log(
-      `${this._p(tag + '-CHARGE')} amountCents=${amountCents} capture=${capture === true} ` +
-      `currency=${currency} ecomind=${finalEcomind}`
-    );
-    console.log(`${this._p(tag + '-CHARGE')} URL: ${config.chargeUrl}`);
-    console.log(
-      `${this._p(tag + '-CHARGE')} privateKey: ${String(config.privateKey || '').slice(0, 12)}...`
-    );
-
-    let chargeRes;
-    try {
-      chargeRes = await fetch(config.chargeUrl, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({
-          amount: amountCents,
-          currency,
-          capture: capture === true,
-          source,
-          ecomind: finalEcomind,
-        }),
-      });
-    } catch (fetchErr) {
-      console.error(`${this._p(tag + '-CHARGE')} 💥 Fetch: ${fetchErr.message}`);
-      throw new Error(
-        `PROVIDER_ERROR: Clover ${tag} charge fetch - ${this._safeStr(fetchErr.message, 'network')}`
-      );
-    }
-
-    const chargeText = await chargeRes.text();
-    console.log(`${this._p(tag + '-CHARGE')} HTTP ${chargeRes.status}`);
-
-    if (chargeRes.status === 401) {
-      console.error(
-        `${this._p(tag + '-CHARGE')} 🚨 401 UNAUTHORIZED\n` +
-        `   privateKey: ${String(config.privateKey || '').slice(0, 12)}...\n` +
-        `   merchantId: ${config.merchantId || 'YOK'}\n` +
-        `   body: ${chargeText.substring(0, 300)}\n` +
-        `   → privateKey Clover dashboard'da geçerli mi?`
-      );
-      throw new Error(
-        `PROVIDER_ERROR: Clover ${tag} charge 401 - privateKey geçersiz (${chargeText.substring(0, 150)})`
-      );
-    }
-
-    if (chargeRes.status === 402) {
-      let chargeData = {};
-      try { chargeData = JSON.parse(chargeText); } catch (_) {}
-
-      const declineCode = String(chargeData.error?.declineCode || '').toLowerCase();
-      const providerCode = String(chargeData.error?.code || '').toLowerCase();
-      const message = this._safeStr(chargeData.error?.message, null);
-      const msg = (message || '').toLowerCase();
-
-      let reason = 'declined';
-
-      if (
-        declineCode === 'issuer_declined' ||
-        declineCode === 'card_declined' ||
-        providerCode === 'card_declined' ||
-        providerCode === 'processing_error'
-      ) {
-        if (/insufficient\s*funds?|over\s*limit|yetersiz\s*bakiye/i.test(msg)) {
-          reason = 'insufficient_funds';
-        } else if (/limit\s*exceeded|activity\s*limit/i.test(msg)) {
-          reason = 'limit_exceeded';
-        } else if (/expired/i.test(msg)) {
-          reason = 'expired_card';
-        } else if (/pick\s*up|stolen|lost\s*card/i.test(msg)) {
-          reason = 'pick_up_card';
-        } else if (/do\s*not\s*honor/i.test(msg)) {
-          reason = 'do_not_honor';
-        } else if (/cvv|cvc|security\s*code/i.test(msg)) {
-          reason = 'cvv_mismatch';
-        } else if (/invalid\s*(card|account|number)/i.test(msg)) {
-          reason = 'invalid_account';
-        } else if (/restricted|blocked|not\s*allowed/i.test(msg)) {
-          reason = 'restricted_card';
-        }
-      }
-
-      if (declineCode === 'insufficient_funds') reason = 'insufficient_funds';
-      else if (declineCode === 'expired_card') reason = 'expired_card';
-      else if (declineCode === 'incorrect_cvc') reason = 'cvv_mismatch';
-      else if (declineCode === 'pick_up_card') reason = 'pick_up_card';
-      else if (declineCode === 'do_not_honor') reason = 'do_not_honor';
-      else if (declineCode === 'invalid_account') reason = 'invalid_account';
-
-      console.log(
-        `${this._p(tag + '-CHARGE')} 402 DECLINED (${declineCode}): ${message} → reason=${reason}`
-      );
-
-      return {
-        success: false,
-        reason,
-        message,
-        providerCode: this._safeStr(chargeData.error?.code, null),
-        declineCode: this._safeStr(chargeData.error?.declineCode, null),
-        raw: chargeData,
-      };
-    }
-
-    if (chargeRes.status === 400) {
-      let chargeData = {};
-      try { chargeData = JSON.parse(chargeText); } catch (_) {}
-      console.error(
-        `${this._p(tag + '-CHARGE')} 🚨 400 BAD REQUEST\n` +
-        `   currency: ${currency}\n` +
-        `   body: ${chargeText.substring(0, 300)}\n` +
-        `   → Currency mismatch ise config.currency yanlış`
-      );
-      throw new Error(
-        `PROVIDER_ERROR: Clover ${tag} charge 400 - ` +
-        `${chargeData.error?.message || chargeText.substring(0, 100)}`
-      );
-    }
-
-    if (chargeRes.status === 403) {
-      throw new Error(`PROVIDER_ERROR: Clover ${tag} charge 403 - merchant kapalı`);
-    }
-    if (chargeRes.status === 429) {
-      throw new Error(`PROVIDER_ERROR: Clover ${tag} charge 429 - rate limit`);
-    }
-    if (chargeRes.status >= 500) {
-      throw new Error(`PROVIDER_ERROR: Clover ${tag} charge ${chargeRes.status}`);
-    }
-    if (!chargeText || chargeText.trim() === '') {
-      throw new Error(`PROVIDER_ERROR: Clover ${tag} charge boş (HTTP ${chargeRes.status})`);
-    }
-
-    let chargeData;
-    try {
-      chargeData = JSON.parse(chargeText);
-    } catch (_) {
-      console.error(`${this._p(tag + '-CHARGE')} Parse: ${chargeText.substring(0, 300)}`);
-      throw new Error(`PROVIDER_ERROR: Clover ${tag} charge parse`);
-    }
-
-    if (
-      chargeData.paid === true ||
-      chargeData.captured === true ||
-      chargeData.status === 'succeeded' ||
-      chargeData.status === 'authorized' ||
-      chargeData.status === 'captured'
-    ) {
-      console.log(`${this._p(tag + '-CHARGE')} ✅ Onaylandı: ${chargeData.id}`);
-      return {
-        success: true,
-        reason: 'approved',
-        authCode: chargeData.auth_code || null,
-        transactionId: chargeData.id,
-        providerKey: this.key,
-        providerName: this.name,
-        merchantId: this.config.merchantId || null,
-        raw: chargeData,
-      };
-    }
-
-    if (chargeData.error) {
-      const code = String(chargeData.error.code || '').toLowerCase();
-      const msg = String(chargeData.error.message || '').toLowerCase();
-      const safeMessage = this._safeStr(chargeData.error.message, null);
-
-      console.log(`${this._p(tag + '-CHARGE')} Hata: code=${code} msg=${msg}`);
-
-      if (/inv\s*term\s*id/i.test(msg)) {
-        console.error(
-          `${this._p(tag + '-CHARGE')} 🚨 TERMINAL/MERCHANT CONFIG HATASI\n` +
-          `   msg=${safeMessage}\n` +
-          `   merchantId=${config.merchantId || 'YOK'}\n` +
-          `   ecomind=${finalEcomind}`
-        );
-        throw new Error(
-          `PROVIDER_ERROR: Clover ${tag} - ${safeMessage || 'merchant/terminal config'}`
-        );
-      }
-
-      if (
-        code === 'authentication_error' ||
-        code === 'unauthorized' ||
-        code === 'rate_limit' ||
-        msg.includes('api key') ||
-        msg.includes('authentication') ||
-        msg.includes('merchant account is not open') ||
-        msg.includes('rate limit') ||
-        msg.includes('too many requests') ||
-        msg.includes('sale count per card') ||
-        msg.includes('sale count per ip') ||
-        msg.includes('greater than configured')
-      ) {
-        console.error(`${this._p(tag + '-CHARGE')} Provider hatası (failover): ${code}`);
-        throw new Error(
-          `PROVIDER_ERROR: Clover ${tag} - ${safeMessage || code || 'provider error'}`
-        );
-      }
-
-      let reason = 'declined';
-      if (code === 'expired_card') reason = 'expired_card';
-      else if (code === 'incorrect_cvc') reason = 'cvv_mismatch';
-      else if (code === 'token_already_used') reason = 'token_already_used';
-      else if (code === 'card_on_file_missing') reason = 'invalid_account';
-      else if (msg.includes('do not honor')) reason = 'do_not_honor';
-      else if (msg.includes('insufficient')) reason = 'insufficient_funds';
-      else if (msg.includes('pick up') || msg.includes('stolen')) reason = 'pick_up_card';
-      else if (msg.includes('invalid') || msg.includes('cancelled') || msg.includes('closed')) reason = 'invalid_account';
-      else if (msg.includes('cvv') || msg.includes('cvc')) reason = 'cvv_mismatch';
-
-      console.log(`${this._p(tag + '-CHARGE')} Kart reddi → ${reason}`);
-
-      return {
-        success: false,
-        reason,
-        message: safeMessage,
-        providerCode: this._safeStr(chargeData.error.code, null),
-        raw: chargeData,
-      };
-    }
-
-    console.warn(
-      `${this._p(tag + '-CHARGE')} Bilinmeyen: ${JSON.stringify(chargeData).substring(0, 300)}`
-    );
-    return {
-      success: false,
-      reason: 'unknown_response',
-      unknown: true,
-      message: 'Sağlayıcıdan bilinmeyen yanıt.',
-      raw: chargeData,
-    };
+  async sale(cardOrToken, amount, _proxyStr = null, extra = {}) {
+    const t = await this._resolveToken(cardOrToken);
+    if (!t.success) return t;
+    return this._chargeWithEcomRetry({
+      token: t.token,
+      amount,
+      capture: true,
+      tag: 'SALE',
+      extra,
+    });
   }
 
-  async capture(paymentId, amount, proxyStr = null) {
-    const { config } = this;
-    const cleanAmount = Math.round(Number(amount) * 100);
-
-    if (!paymentId) {
-      return { success: false, reason: 'missing_payment_id', message: 'Payment ID gerekli.' };
-    }
-
-    const clientIp = (typeof proxyStr === 'string' && proxyStr.trim())
-      ? proxyStr.trim()
-      : '127.0.0.1';
-
-    console.log(`${this._p('CAPTURE')} paymentId=${paymentId} amount=${cleanAmount}`);
-
-    let res;
-    try {
-      res = await fetch(`${config.chargeUrl}/${paymentId}/capture`, {
-        method: 'POST',
-        headers: {
-          accept: 'application/json',
-          Authorization: `Bearer ${config.privateKey}`,
-          'content-type': 'application/json',
-          'x-forwarded-for': clientIp,
-        },
-        body: JSON.stringify({ amount: cleanAmount }),
-      });
-    } catch (err) {
-      throw new Error(
-        `PROVIDER_ERROR: Clover capture fetch - ${this._safeStr(err.message, 'network')}`
-      );
-    }
-
-    const text = await res.text();
-    console.log(`${this._p('CAPTURE')} HTTP ${res.status}`);
-
-    if (res.status === 401 || res.status === 403) {
-      console.error(`${this._p('CAPTURE')} 🚨 ${res.status}: ${text.substring(0, 200)}`);
-      throw new Error(`PROVIDER_ERROR: Clover capture ${res.status} - yetki yok`);
-    }
-
-    let data;
-    try {
-      data = JSON.parse(text);
-    } catch (_) {
-      throw new Error('PROVIDER_ERROR: Clover capture parse');
-    }
-
-    if (
-      data.status === 'captured' ||
-      data.status === 'succeeded' ||
-      data.captured === true ||
-      data.paid === true
-    ) {
-      console.log(`${this._p('CAPTURE')} ✅ ${data.id || paymentId}`);
-      return { success: true, reason: 'captured', transactionId: data.id || paymentId, raw: data };
-    }
-
-    if (data.error) {
-      const code = String(data.error.code || '').toLowerCase();
-      const safeMessage = this._safeStr(data.error.message, null);
-      if (code === 'authentication_error' || code === 'unauthorized') {
-        throw new Error(`PROVIDER_ERROR: Clover capture - ${safeMessage || 'auth'}`);
-      }
-      return { success: false, reason: code || 'capture_failed', message: safeMessage, raw: data };
-    }
-
-    return { success: false, reason: 'unknown_response', message: 'Bilinmeyen capture yanıtı.', raw: data };
-  }
-
-  async refund(paymentId, amount, proxyStr = null) {
-    const { config } = this;
-    const cleanAmount = Math.round(Number(amount) * 100);
-
-    if (!paymentId) {
-      return { success: false, reason: 'missing_payment_id', message: 'Payment ID gerekli.' };
-    }
-
-    const clientIp = (typeof proxyStr === 'string' && proxyStr.trim())
-      ? proxyStr.trim()
-      : '127.0.0.1';
-
-    console.log(`${this._p('REFUND')} paymentId=${paymentId} amount=${cleanAmount}`);
-
-    let res;
-    try {
-      res = await fetch(`${config.chargeUrl}/${paymentId}/refund`, {
-        method: 'POST',
-        headers: {
-          accept: 'application/json',
-          Authorization: `Bearer ${config.privateKey}`,
-          'content-type': 'application/json',
-          'x-forwarded-for': clientIp,
-        },
-        body: JSON.stringify({ amount: cleanAmount }),
-      });
-    } catch (err) {
-      throw new Error(
-        `PROVIDER_ERROR: Clover refund fetch - ${this._safeStr(err.message, 'network')}`
-      );
-    }
-
-    const text = await res.text();
-    console.log(`${this._p('REFUND')} HTTP ${res.status}`);
-
-    if (res.status === 401 || res.status === 403) {
-      console.error(`${this._p('REFUND')} 🚨 ${res.status}: ${text.substring(0, 200)}`);
-      throw new Error(`PROVIDER_ERROR: Clover refund ${res.status} - yetki yok`);
-    }
-
-    let data;
-    try {
-      data = JSON.parse(text);
-    } catch (_) {
-      throw new Error('PROVIDER_ERROR: Clover refund parse');
-    }
-
-    if (data.status === 'refunded' || data.refunded === true || data.type === 'REFUND') {
-      console.log(`${this._p('REFUND')} ✅ ${data.id}`);
-      return { success: true, reason: 'refunded', message: 'İade başarılı.', raw: data };
-    }
-
-    if (data.error) {
-      const code = String(data.error.code || '').toLowerCase();
-      const safeMessage = this._safeStr(data.error.message, null);
-      if (code === 'authentication_error' || code === 'unauthorized') {
-        throw new Error(`PROVIDER_ERROR: Clover refund - ${safeMessage || 'auth'}`);
-      }
-      return { success: false, reason: code || 'refund_failed', message: safeMessage, raw: data };
-    }
-
-    return { success: false, reason: 'unknown_response', message: 'Bilinmeyen refund yanıtı.', raw: data };
-  }
-
-  // ⭐ v13: verify() — $0 yoksa $1.2 + void fallback
+  // ============================================================
+  // PUBLIC — verify
+  // ============================================================
   async verify(card, proxyStr = null, options = {}) {
+    // proxyStr bazen options objesi olarak gelebilir (backward compat)
     if (
       proxyStr !== null &&
       typeof proxyStr === 'object' &&
@@ -682,66 +417,92 @@ class CloverProvider extends BaseProvider {
     }
     if (options == null) options = {};
 
+    const fallbackToAuth = options.fallbackToAuth === true;
+
+    const t = await this._resolveToken(card);
+    if (!t.success) return t;
+
     const supportsZero = this.config.zeroAuth !== false;
     const requestedAmount = Number(
-      options.amount != null
-        ? options.amount
-        : card._amount != null
-          ? card._amount
-          : 0
+      options.amount != null ? options.amount :
+      card && card._amount != null ? card._amount : 0
     );
-    const amount = Number.isFinite(requestedAmount) && requestedAmount > 0
-      ? requestedAmount
-      : 0;
+    const amount = Number.isFinite(requestedAmount) && requestedAmount > 0 ?
+      requestedAmount :
+      0;
 
     if (amount === 0 && !supportsZero) {
-      console.warn(
-        `${this._p('VERIFY')} ⚠ $0 yok (zeroAuth=false) → $1.2 + void fallback`
-      );
-      return this._verifyWithFallback(card, proxyStr);
+      if (fallbackToAuth) {
+        console.warn(
+          `${this._p('VERIFY')} ⚠ zeroAuth=false → $1.2 + void fallback (kullanıcı istedi)`
+        );
+        return this._verifyWithFallback(t.token);
+      }
+      console.log(`${this._p('VERIFY')} ⚠ zeroAuth=false, fallback istenmedi → DEAD`);
+      return {
+        success: false,
+        reason: 'zero_auth_unsupported',
+        status: 'DEAD',
+        message: 'Bu merchant $0 auth desteklemiyor.',
+        provider: this.name,
+        providerKey: this.key,
+        actionType: 'verify',
+      };
     }
-
-    const amountCents = Math.round(amount * 100);
-    const capture = options.capture === true || card._capture === true;
-
-    const v = this._validateCard(card);
-    if (!v.ok) {
-      console.error(`${this._p('VERIFY')} ❌ Kart: ${v.reason}`);
-      return { success: false, reason: v.reason, message: 'Kart doğrulaması başarısız.', raw: v.raw };
-    }
-    const { pan, expMonth, expYear } = v;
-
-    console.log(
-      `${this._p('VERIFY')} amount=$${amount.toFixed(2)} (${amountCents} cent) ` +
-      `capture=${capture} zeroAuth=${supportsZero}`
-    );
-
-    return this._chargeWithEcomRetry({
-      cardData: { pan, expMonth, expYear, cvv: card.cvv },
-      amountCents,
-      capture,
-      tag: 'VERIFY',
-      proxyStr,
-      allowZero: true,
-    });
-  }
-
-  // ⭐ v13: $1.2 preauth + void fallback
-  async _verifyWithFallback(card, proxyStr) {
-    const FALLBACK_AMOUNT = 1.2;
-    const v = this._validateCard(card);
-    if (!v.ok) {
-      return { success: false, reason: v.reason, message: 'Kart doğrulaması başarısız.', raw: v.raw };
-    }
-    const { pan, expMonth, expYear } = v;
-    const amountCents = Math.round(FALLBACK_AMOUNT * 100);
 
     const result = await this._chargeWithEcomRetry({
-      cardData: { pan, expMonth, expYear, cvv: card.cvv },
-      amountCents,
+      token: t.token,
+      amount,
+      capture: options.capture === true || (card && card._capture === true),
+      tag: 'VERIFY',
+      extra: {},
+      allowZero: true,
+    });
+
+    if (amount === 0 && !result.success && fallbackToAuth === true && FALLBACK_REASONS.has(result.reason))
+      {
+      console.warn(
+        `${this._p('VERIFY')} ⚠ $0 declined (${result.reason}) → $1.2 + void fallback (kullanıcı istedi)`
+      );
+      const fallback = await this._verifyWithFallback(t.token);
+      if (fallback.success) {
+        return {
+          ...fallback,
+          fallbackAttempted: true,
+          fallbackFrom: result.reason,
+        };
+      }
+      return {
+        ...result,
+        fallbackAttempted: true,
+        fallbackResult: fallback,
+      };
+    }
+
+    if (amount === 0 && !result.success) {
+      if (fallbackToAuth === true) {
+        console.log(
+          `${this._p('VERIFY')} ⚠ $0 declined (${result.reason}) — fallback listesinde yok → DEAD`
+        );
+      } else {
+        console.log(
+          `${this._p('VERIFY')} ⚠ $0 declined (${result.reason}) — fallback istenmedi → DEAD`
+        );
+      }
+    }
+
+    return result;
+  }
+
+  // ============================================================
+  async _verifyWithFallback(token) {
+    const FALLBACK_AMOUNT = 1.2;
+    const result = await this._chargeWithEcomRetry({
+      token,
+      amount: FALLBACK_AMOUNT,
       capture: false,
       tag: 'VERIFY-FALLBACK',
-      proxyStr,
+      extra: {},
       allowZero: false,
     });
 
@@ -750,21 +511,19 @@ class CloverProvider extends BaseProvider {
 
     if (result.success && result.transactionId) {
       try {
-        const voidRes = await fetch(
-          `${this.config.chargeUrl}/${result.transactionId}/void`,
-          {
+        const voidRes = await this._safeFetch(
+          `${this.config.chargeUrl}/${result.transactionId}/void`, {
             method: 'POST',
             headers: {
               accept: 'application/json',
               Authorization: `Bearer ${this.config.privateKey}`,
               'content-type': 'application/json',
+              'x-forwarded-for': this._forwardedFor(),
             },
           }
         );
         const voidText = await voidRes.text();
-        console.log(
-          `${this._p('VERIFY-FALLBACK')} void HTTP ${voidRes.status}: ${voidText.substring(0, 120)}`
-        );
+        console.log(`${this._p('VERIFY-FALLBACK')} void HTTP ${voidRes.status}`);
         result.voided = voidRes.ok;
       } catch (e) {
         console.warn(`${this._p('VERIFY-FALLBACK')} void hatası: ${e.message}`);
@@ -775,128 +534,586 @@ class CloverProvider extends BaseProvider {
     return result;
   }
 
+  // ============================================================
   async _chargeWithEcomRetry({
-    cardData,
-    amountCents,
+    token,
+    amount,
     capture,
     tag,
-    proxyStr,
+    extra = {},
     allowZero = false,
   }) {
-    const ecomind = this.config.ecomind || 'moto';
-
-    const tokenResult = await this._createToken(cardData, tag);
-    if (!tokenResult.success) return tokenResult;
-
-    console.log(`${this._p(tag)} ✅ Token: ${tokenResult.tokenId}`);
-
-    let result = await this._createCharge({
-      amountCents,
-      capture,
-      source: tokenResult.tokenId,
-      tag,
-      ecomind,
-      allowZero,
-      proxyStr,
-    });
-
-    if (
-      !result.success &&
-      result.reason === 'restricted_card' &&
-      ecomind === 'moto'
-    ) {
-      console.log(
-        `${this._p(tag)} 🔄 restricted_card (moto) → ecom ile yeniden deneniyor...`
-      );
-
-      const retryTag = tag + '-ECOM';
-      const tokenResult2 = await this._createToken(cardData, retryTag);
-      if (!tokenResult2.success) {
-        return {
-          ...result,
-          ecomind,
-          retry: {
-            attempted: true,
-            success: false,
-            from: 'moto',
-            to: 'ecom',
-            step: 'token_create',
-            error: tokenResult2.message || tokenResult2.reason,
-          },
-        };
-      }
-
-      console.log(`${this._p(retryTag)} ✅ Token (ecom): ${tokenResult2.tokenId}`);
-
-      const result2 = await this._createCharge({
-        amountCents,
-        capture,
-        source: tokenResult2.tokenId,
-        tag: retryTag,
-        ecomind: 'ecom',
-        allowZero,
-        proxyStr,
-      });
-
-      if (result2.success) {
-        console.log(`${this._p(tag)} ✅ ECOM retry BAŞARILI`);
-        return {
-          ...result2,
-          ecomind: 'ecom',
-          retriedFrom: 'moto',
-          retry: {
-            attempted: true,
-            success: true,
-            from: 'moto',
-            to: 'ecom',
-            motoReason: result.reason,
-            motoMessage: result.message,
-          },
-        };
-      }
-
+    const value = Number(amount);
+    if (!allowZero && (!Number.isFinite(value) || value <= 0)) {
       return {
-        ...result2,
-        ecomind: 'ecom',
-        retry: {
-          attempted: true,
-          success: false,
-          from: 'moto',
-          to: 'ecom',
-          moto: {
-            reason: result.reason,
-            message: result.message,
-            providerCode: result.providerCode,
-          },
-          ecom: {
-            reason: result2.reason,
-            message: result2.message,
-            providerCode: result2.providerCode,
-          },
-        },
+        success: false,
+        reason: 'invalid_amount',
+        message: 'Tutar pozitif olmalı.'
+      };
+    }
+    if (allowZero && (!Number.isFinite(value) || value < 0)) {
+      return {
+        success: false,
+        reason: 'invalid_amount',
+        message: 'Tutar negatif olamaz.'
       };
     }
 
-    return { ...result, ecomind };
+    const idempotencyKey =
+      extra.idempotencyKey ||
+      `${this.key}-${tag}-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+
+    const primaryEcomind = this.config.ecomind || 'ecom';
+
+    let result = await this._createCharge({
+      amountCents: Math.round(value * 100),
+      capture,
+      source: token,
+      tag,
+      ecomind: primaryEcomind,
+      idempotencyKey,
+      currency: extra.currency,
+      allowZero: allowZero && value === 0,
+    });
+
+    // ⭐ FIX: retry sadece /ecomind/i mesajlı 400'de
+    if (result && !result.success && result.statusCode === 400 && /ecomind/i.test(String(result.message || ''))) {
+      console.log(`${this._p(tag)} ecomind=${primaryEcomind} reddi → moto denenecek`);
+      result = await this._createCharge({
+        amountCents: Math.round(value * 100),
+        capture,
+        source: token,
+        tag,
+        ecomind: 'moto',
+        idempotencyKey: `${idempotencyKey}-moto`,
+        currency: extra.currency,
+        allowZero: allowZero && value === 0,
+      });
+    }
+
+    return result;
   }
 
-  extractChecks(raw) {
-    const cloverSource = raw.source || raw.response?.source;
+  // ============================================================
+  async _createCharge({
+    amountCents,
+    capture,
+    source,
+    tag = 'CHARGE',
+    ecomind,
+    idempotencyKey,
+    currency: requestedCurrency,
+    allowZero = false,
+  }) {
+    const {
+      config
+    } = this;
+
+    if (!this._isToken(source)) {
+      return {
+        success: false,
+        reason: 'invalid_payment_method',
+        message: 'clv_ token gerekli.'
+      };
+    }
+    if (!allowZero && amountCents <= 0) {
+      return {
+        success: false,
+        reason: 'invalid_amount',
+        message: 'Geçersiz tutar.'
+      };
+    }
+    if (!idempotencyKey || String(idempotencyKey).length > 120) {
+      return {
+        success: false,
+        reason: 'idempotency_key_required',
+        message: 'Clover işlem anahtarı gerekli.'
+      };
+    }
+
+    let currency = String(requestedCurrency || config.currency || 'USD').toLowerCase();
+    const finalEcomind = ecomind || config.ecomind || 'ecom';
+    const clientIp = this._forwardedFor();
+
+    const headers = {
+      accept: 'application/json',
+      Authorization: `Bearer ${config.privateKey}`,
+      'content-type': 'application/json',
+      'idempotency-key': String(idempotencyKey),
+      'x-forwarded-for': clientIp,
+    };
+
+    console.log(
+      `${this._p(tag + '-CHARGE')} amountCents=${amountCents} capture=${capture === true} ` +
+      `currency=${currency} ecomind=${finalEcomind} source=${String(source).slice(0, 12)}…` +
+      (this.staticProxy ? ' | proxy' : ' | direct')
+    );
+
+    const sendCharge = (chargeCurrency) =>
+      this._safeFetch(config.chargeUrl, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          amount: amountCents,
+          currency: chargeCurrency,
+          capture: capture === true,
+          source,
+          ecomind: finalEcomind,
+        }),
+      });
+
+    let chargeRes;
+    try {
+      chargeRes = await sendCharge(currency);
+      const fallbackCurrency = String(config.fallbackCurrency || '').toUpperCase();
+      if (chargeRes.status === 400 && fallbackCurrency && fallbackCurrency !== currency.toUpperCase()) {
+        console.log(`${this._p(tag + '-CHARGE')} HTTP 400; retry with ${fallbackCurrency}`);
+        currency = fallbackCurrency;
+        chargeRes = await sendCharge(currency);
+      }
+    } catch (fetchErr) {
+      console.error(`${this._p(tag + '-CHARGE')} 💥 Fetch: ${fetchErr.message}`);
+      throw new Error(
+        `PROVIDER_ERROR: Clover ${tag} charge fetch - ${this._safeStr(fetchErr.message, 'network')}`
+      );
+    }
+
+    const chargeText = await chargeRes.text();
+    console.log(`${this._p(tag + '-CHARGE')} HTTP ${chargeRes.status}`);
+
+    if (chargeRes.status === 401) {
+      console.error(`${this._p(tag + '-CHARGE')} 🚨 401 — privateKey geçersiz`);
+      throw new Error(`PROVIDER_ERROR: Clover ${tag} charge 401`);
+    }
+
+    if (chargeRes.status === 402) {
+      let chargeData = {};
+      try {
+        chargeData = JSON.parse(chargeText);
+      } catch (_) {}
+
+      const declineCode = String((chargeData.error && chargeData.error.declineCode) || '').toLowerCase();
+      const providerCode = String((chargeData.error && chargeData.error.code) || '').toLowerCase();
+      const message = this._safeStr(chargeData.error && chargeData.error.message, null);
+      const msg = (message || '').toLowerCase();
+
+      let reason = 'declined';
+
+      if (
+        declineCode === 'issuer_declined' ||
+        declineCode === 'card_declined' ||
+        providerCode === 'card_declined' ||
+        providerCode === 'processing_error'
+      ) {
+        if (/insufficient\s*funds?|over\s*limit/i.test(msg)) reason = 'insufficient_funds';
+        else if (/limit\s*exceeded|activity\s*limit/i.test(msg)) reason = 'limit_exceeded';
+        else if (/expired/i.test(msg)) reason = 'expired_card';
+        else if (/pick\s*up|stolen|lost\s*card/i.test(msg)) reason = 'pick_up_card';
+        else if (/do\s*not\s*honor/i.test(msg)) reason = 'do_not_honor';
+        else if (/cvv|cvc|security\s*code/i.test(msg)) reason = 'cvv_mismatch';
+        else if (/invalid\s*(card|account|number)/i.test(msg)) reason = 'invalid_account';
+        else if (/restricted|blocked|not\s*allowed/i.test(msg)) reason = 'restricted_card';
+      }
+
+      if (declineCode === 'insufficient_funds') reason = 'insufficient_funds';
+      else if (declineCode === 'expired_card') reason = 'expired_card';
+      else if (declineCode === 'incorrect_cvc') reason = 'cvv_mismatch';
+      else if (declineCode === 'pick_up_card') reason = 'pick_up_card';
+      else if (declineCode === 'do_not_honor') reason = 'do_not_honor';
+      else if (declineCode === 'invalid_account') reason = 'invalid_account';
+
+      console.log(`${this._p(tag + '-CHARGE')} 402 DECLINED (${declineCode}) → ${reason}`);
+
+      return {
+        success: false,
+        reason,
+        message,
+        providerCode: this._safeStr(chargeData.error && chargeData.error.code, null),
+        declineCode: this._safeStr(chargeData.error && chargeData.error.declineCode, null),
+        statusCode: 402,
+        raw: chargeData,
+      };
+    }
+
+    if (chargeRes.status === 400) {
+      let chargeData = {};
+      try {
+        chargeData = JSON.parse(chargeText);
+      } catch (_) {}
+      const msg = this._safeStr((chargeData.error && chargeData.error.message) || chargeData.message, null);
+      console.error(`${this._p(tag + '-CHARGE')} 🚨 400: ${msg || 'yok'}`);
+      const lower = (msg || '').toLowerCase();
+      if (/token|source/.test(lower)) {
+        return {
+          success: false,
+          reason: 'invalid_payment_method',
+          message: msg,
+          statusCode: 400,
+          raw: chargeData
+        };
+      }
+      return {
+        success: false,
+        reason: 'invalid_amount',
+        message: msg || 'Provider 400',
+        statusCode: 400,
+        raw: chargeData
+      };
+    }
+
+    if (chargeRes.status === 403) throw new Error(`PROVIDER_ERROR: Clover ${tag} charge 403 - merchant kapalı`);
+    if (chargeRes.status === 429) throw new Error(`PROVIDER_ERROR: Clover ${tag} charge 429 - rate limit`);
+    if (chargeRes.status >= 500) throw new Error(`PROVIDER_ERROR: Clover ${tag} charge ${chargeRes.status}`);
+    if (!chargeText || chargeText.trim() === '') {
+      throw new Error(`PROVIDER_ERROR: Clover ${tag} charge boş`);
+    }
+
+    let chargeData;
+    try {
+      chargeData = JSON.parse(chargeText);
+    } catch (_) {
+      throw new Error(`PROVIDER_ERROR: Clover ${tag} charge parse`);
+    }
+
+    if (
+      chargeData.paid === true ||
+      chargeData.captured === true ||
+      chargeData.status === 'succeeded' ||
+      chargeData.status === 'authorized' ||
+      chargeData.status === 'captured'
+    ) {
+      console.log(`${this._p(tag + '-CHARGE')} ✅ ${chargeData.id}`);
+      return {
+        success: true,
+        reason: 'approved',
+        authCode: chargeData.auth_code || null,
+        transactionId: chargeData.id,
+        providerKey: this.key,
+        providerName: this.name,
+        merchantId: config.merchantId || null,
+        raw: chargeData,
+      };
+    }
+
+    if (chargeData.error) {
+      const code = String(chargeData.error.code || '').toLowerCase();
+      const msg = String(chargeData.error.message || '').toLowerCase();
+      const safeMessage = this._safeStr(chargeData.error.message, null);
+
+      if (/inv\s*term\s*id/i.test(msg)) {
+        throw new Error(`PROVIDER_ERROR: Clover ${tag} - ${safeMessage || 'config'}`);
+      }
+
+      if (
+        code === 'authentication_error' || code === 'unauthorized' ||
+        code === 'rate_limit' ||
+        msg.includes('api key') || msg.includes('authentication') ||
+        msg.includes('merchant account is not open') ||
+        msg.includes('rate limit') || msg.includes('too many requests')
+      ) {
+        throw new Error(`PROVIDER_ERROR: Clover ${tag} - ${safeMessage || code || 'provider error'}`);
+      }
+
+      let reason = 'declined';
+      if (code === 'expired_card') reason = 'expired_card';
+      else if (code === 'incorrect_cvc') reason = 'cvv_mismatch';
+      else if (code === 'token_already_used') reason = 'token_already_used';
+      else if (msg.includes('do not honor')) reason = 'do_not_honor';
+      else if (msg.includes('insufficient')) reason = 'insufficient_funds';
+      else if (msg.includes('pick up') || msg.includes('stolen')) reason = 'pick_up_card';
+      else if (msg.includes('invalid') || msg.includes('cancelled')) reason = 'invalid_account';
+      else if (msg.includes('cvv') || msg.includes('cvc')) reason = 'cvv_mismatch';
+
+      return {
+        success: false,
+        reason,
+        message: safeMessage,
+        providerCode: this._safeStr(chargeData.error.code, null),
+        raw: chargeData,
+      };
+    }
+
     return {
-      cvc: cloverSource?.cvc_check || null,
-      avsAddress: cloverSource?.address_line1_check || null,
-      avsZip: cloverSource?.address_zip_check || null,
-      networkStatus:
-        raw.outcome?.network_status ||
-        raw.response?.outcome?.network_status ||
-        this._safeStr(raw.error?.message || raw.error?.declineCode, null),
+      success: false,
+      reason: 'unknown_response',
+      unknown: true,
+      message: 'Bilinmeyen yanıt.',
+      raw: chargeData,
+    };
+  }
+
+  // ============================================================
+  async capture(paymentId, amount, _proxyStr = null) {
+    const {
+      config
+    } = this;
+    const cleanAmount = Math.round(Number(amount) * 100);
+    if (!paymentId) return {
+      success: false,
+      reason: 'missing_payment_id',
+      message: 'Payment ID gerekli.'
+    };
+    if (!Number.isFinite(cleanAmount) || cleanAmount <= 0) {
+      return {
+        success: false,
+        reason: 'invalid_amount',
+        message: 'Geçersiz capture tutarı.'
+      };
+    }
+
+    const clientIp = this._forwardedFor();
+    console.log(`${this._p('CAPTURE')} paymentId=${paymentId} amount=${cleanAmount}`);
+
+    let res;
+    try {
+      res = await this._safeFetch(`${config.chargeUrl}/${paymentId}/capture`, {
+        method: 'POST',
+        headers: {
+          accept: 'application/json',
+          Authorization: `Bearer ${config.privateKey}`,
+          'content-type': 'application/json',
+          'x-forwarded-for': clientIp,
+        },
+        body: JSON.stringify({
+          amount: cleanAmount
+        }),
+      });
+    } catch (err) {
+      throw new Error(`PROVIDER_ERROR: Clover capture fetch - ${this._safeStr(err.message, 'network')}`);
+    }
+
+    const text = await res.text();
+    console.log(`${this._p('CAPTURE')} HTTP ${res.status}`);
+
+    if (res.status === 401 || res.status === 403) {
+      throw new Error(`PROVIDER_ERROR: Clover capture ${res.status}`);
+    }
+
+    let data;
+    try {
+      data = JSON.parse(text);
+    } catch (_) {
+      throw new Error('PROVIDER_ERROR: Clover capture parse');
+    }
+
+    if (data.status === 'captured' || data.status === 'succeeded' || data.captured === true || data.paid === true) {
+      return {
+        success: true,
+        reason: 'captured',
+        transactionId: data.id || paymentId,
+        providerKey: this.key,
+        providerName: this.name,
+        merchantId: config.merchantId || null,
+        raw: data,
+      };
+    }
+
+    if (data.error) {
+      const code = String(data.error.code || '').toLowerCase();
+      const safeMessage = this._safeStr(data.error.message, null);
+      if (code === 'authentication_error' || code === 'unauthorized') {
+        throw new Error(`PROVIDER_ERROR: Clover capture - ${safeMessage || 'auth'}`);
+      }
+      return {
+        success: false,
+        reason: code || 'capture_failed',
+        message: safeMessage,
+        raw: data
+      };
+    }
+
+    return {
+      success: false,
+      reason: 'unknown_response',
+      message: 'Bilinmeyen capture yanıtı.',
+      raw: data
+    };
+  }
+
+  async refund(paymentId, amount, _proxyStr = null) {
+    const {
+      config
+    } = this;
+    const cleanAmount = Math.round(Number(amount) * 100);
+    if (!paymentId) return {
+      success: false,
+      reason: 'missing_payment_id',
+      message: 'Payment ID gerekli.'
+    };
+    if (!Number.isFinite(cleanAmount) || cleanAmount <= 0) {
+      return {
+        success: false,
+        reason: 'invalid_amount',
+        message: 'Geçersiz refund tutarı.'
+      };
+    }
+
+    const clientIp = this._forwardedFor();
+    console.log(`${this._p('REFUND')} paymentId=${paymentId} amount=${cleanAmount}`);
+
+    let res;
+    try {
+      res = await this._safeFetch(`${config.chargeUrl}/${paymentId}/refund`, {
+        method: 'POST',
+        headers: {
+          accept: 'application/json',
+          Authorization: `Bearer ${config.privateKey}`,
+          'content-type': 'application/json',
+          'x-forwarded-for': clientIp,
+        },
+        body: JSON.stringify({
+          amount: cleanAmount
+        }),
+      });
+    } catch (err) {
+      throw new Error(`PROVIDER_ERROR: Clover refund fetch - ${this._safeStr(err.message, 'network')}`);
+    }
+
+    const text = await res.text();
+    console.log(`${this._p('REFUND')} HTTP ${res.status}`);
+
+    if (res.status === 401 || res.status === 403) {
+      throw new Error(`PROVIDER_ERROR: Clover refund ${res.status}`);
+    }
+
+    let data;
+    try {
+      data = JSON.parse(text);
+    } catch (_) {
+      throw new Error('PROVIDER_ERROR: Clover refund parse');
+    }
+
+    if (data.status === 'refunded' || data.refunded === true || data.type === 'REFUND') {
+      return {
+        success: true,
+        reason: 'refunded',
+        message: 'İade başarılı.',
+        providerKey: this.key,
+        providerName: this.name,
+        merchantId: config.merchantId || null,
+        raw: data,
+      };
+    }
+
+    if (data.error) {
+      const code = String(data.error.code || '').toLowerCase();
+      const safeMessage = this._safeStr(data.error.message, null);
+      if (code === 'authentication_error' || code === 'unauthorized') {
+        throw new Error(`PROVIDER_ERROR: Clover refund - ${safeMessage || 'auth'}`);
+      }
+      return {
+        success: false,
+        reason: code || 'refund_failed',
+        message: safeMessage,
+        raw: data
+      };
+    }
+
+    return {
+      success: false,
+      reason: 'unknown_response',
+      message: 'Bilinmeyen refund yanıtı.',
+      raw: data
+    };
+  }
+
+  async voidTransaction(paymentId, _proxyStr = null) {
+    const {
+      config
+    } = this;
+    if (!paymentId) return {
+      success: false,
+      reason: 'missing_payment_id',
+      message: 'Payment ID gerekli.'
+    };
+
+    const clientIp = this._forwardedFor();
+    console.log(`${this._p('VOID')} paymentId=${paymentId}`);
+
+    let res;
+    try {
+      res = await this._safeFetch(`${config.chargeUrl}/${paymentId}/void`, {
+        method: 'POST',
+        headers: {
+          accept: 'application/json',
+          Authorization: `Bearer ${config.privateKey}`,
+          'content-type': 'application/json',
+          'x-forwarded-for': clientIp,
+        },
+      });
+    } catch (err) {
+      throw new Error(`PROVIDER_ERROR: Clover void fetch - ${this._safeStr(err.message, 'network')}`);
+    }
+
+    const text = await res.text();
+    console.log(`${this._p('VOID')} HTTP ${res.status}`);
+
+    if (res.status === 401 || res.status === 403) {
+      throw new Error(`PROVIDER_ERROR: Clover void ${res.status}`);
+    }
+
+    let data;
+    try {
+      data = JSON.parse(text);
+    } catch (_) {
+      throw new Error('PROVIDER_ERROR: Clover void parse');
+    }
+
+    if (data.status === 'voided' || data.voided === true || data.status === 'succeeded') {
+      return {
+        success: true,
+        reason: 'voided',
+        transactionId: data.id || paymentId,
+        providerKey: this.key,
+        providerName: this.name,
+        merchantId: config.merchantId || null,
+        raw: data,
+      };
+    }
+
+    if (data.error) {
+      const code = String(data.error.code || '').toLowerCase();
+      const safeMessage = this._safeStr(data.error.message, null);
+      if (code === 'authentication_error' || code === 'unauthorized') {
+        throw new Error(`PROVIDER_ERROR: Clover void - ${safeMessage || 'auth'}`);
+      }
+      return {
+        success: false,
+        reason: code || 'void_failed',
+        message: safeMessage,
+        raw: data
+      };
+    }
+
+    return {
+      success: false,
+      reason: 'unknown_response',
+      message: 'Bilinmeyen void yanıtı.',
+      raw: data
+    };
+  }
+
+  async void(paymentId, proxyStr) {
+    return this.voidTransaction(paymentId, proxyStr);
+  }
+
+  // ============================================================
+  extractChecks(raw) {
+    const cloverSource = (raw && raw.source) || (raw && raw.response && raw.response.source);
+    return {
+      cvc: (cloverSource && cloverSource.cvc_check) || null,
+      avsAddress: (cloverSource && cloverSource.address_line1_check) || null,
+      avsZip: (cloverSource && cloverSource.address_zip_check) || null,
+      networkStatus: (raw && raw.outcome && raw.outcome.network_status) ||
+        (raw && raw.response && raw.response.outcome && raw.response.outcome.network_status) ||
+        this._safeStr((raw && raw.error && (raw.error.message || raw.error.declineCode)), null),
     };
   }
 
   extractTransaction(raw) {
     return {
-      authCode: raw.auth_code || raw.response?.auth_code || null,
-      chargeId: raw.id || raw.response?.id || raw.error?.charge || null,
+      authCode: (raw && raw.auth_code) || (raw && raw.response && raw.response.auth_code) || null,
+      chargeId: (raw && raw.id) || (raw && raw.response && raw.response.id) || (raw && raw.error && raw.error.charge) || null,
     };
   }
 
@@ -906,10 +1123,12 @@ class CloverProvider extends BaseProvider {
       preAuthorization: true,
       capture: true,
       refund: true,
-      void: false,
+      void: true,
       tokenizedPayment: true,
       rawCardVerification: true,
-      requiresClientSideTokenization: true,
+      requiresClientSideTokenization: false,
+      serverSideTokenization: true,
+      hostedTokenization: false,
     };
   }
 }

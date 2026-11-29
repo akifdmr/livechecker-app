@@ -5,13 +5,15 @@
 // ============================================================
 const express = require('express');
 const router = express.Router();
-const { authMiddleware } = require('../auth');
+const { authMiddleware, requirePermission } = require('../auth');
+const { CreditsSettingsService } = require('../services/CreditsSettingsService');
 const db = require('../db');
 const CardParser = require('../services/CardParser');
 const { mapReason } = require('../utils/reasonMapper');
 
 module.exports = (deps) => {
   const { cardChecker, dbService, processorRoutingService } = deps;
+  const financeService = new CreditsSettingsService(dbService.pool);
 
   // ============================================================
   // HELPERS
@@ -1310,6 +1312,7 @@ module.exports = (deps) => {
   // POST /verify
   // ============================================================
   router.post('/verify', authMiddleware, async (req, res) => {
+    return res.status(410).json({ code: 'HOSTED_PAYMENT_REQUIRED', error: 'Ham kart doğrulaması kapalı. İşlem sağlayıcı hosted/tokenization POS akışından başlatılmalı.' });
     const { card } = req.body;
     if (!card) return res.status(400).json({ error: 'card gerekli' });
     const parsed = CardParser.parseSimple(card);
@@ -1357,70 +1360,168 @@ module.exports = (deps) => {
   // ============================================================
   // POST /live-cards/:id/recheck
   // ============================================================
+
+  // ============================================================
+  // POST /live-cards/:id/recheck
+  // force=true  → ImportService.recheckCard (cooldown YOK, sıfırdan check)
+  // force=false → eski cooldown'lu akış
+  // ============================================================
   router.post('/live-cards/:id/recheck', authMiddleware, async (req, res) => {
-    const { id } = req.params;
-    const { bulkMode = false } = req.body || {};
-    const isAdmin = isAdminUser(req);
+    return res.status(410).json({ code: 'HOSTED_PAYMENT_REQUIRED', error: 'Kayıtlı ham kartla tekrar kontrol kapalı.' });
     try {
-      const cardResult = isAdmin
-        ? await db.pool.query('SELECT * FROM live_cards_full WHERE id = $1', [id])
-        : await db.pool.query(
-            'SELECT * FROM live_cards_full WHERE id = $1 AND (user_id = $2 OR checked_by_user_id = $2)',
-            [id, req.user.id]
-          );
-      if (cardResult.rows.length === 0) return res.status(404).json({ error: 'Kart bulunamadı' });
+      const fallbackToAuth = req.body?.fallbackToAuth === true;
+      const cardId = parseInt(req.params.id, 10);
+      if (!Number.isFinite(cardId) || cardId <= 0) {
+        return res.status(400).json({ error: 'Geçersiz kart ID' });
+      }
 
-      const card = cardResult.rows[0];
-      await recordAdminActionIfAny(req, card, 'card.recheck');
+      const force = req.body?.force === true || req.query.force === 'true';
+      const bulkMode = req.body?.bulkMode === true;
+      const provider = req.body?.provider || null;
+      const operation = req.body?.operation || 'live_check';
+      const amount = Number(req.body?.amount) || 0;
 
-      const cooldownMinutes = bulkMode ? 0 : 5;
-      if (cooldownMinutes > 0) {
-        const recent = await db.pool.query(
-          `SELECT COUNT(*)::int AS cnt FROM charge_audit WHERE live_card_id = $1 AND action = 'live_check' AND created_at > NOW() - ($2 || ' minutes')::interval`,
-          [id, String(cooldownMinutes)]
+      // ⭐ KRİTİK: importService'i app.locals'tan al
+      const importService = req.app.locals?.importService
+        || req.app.locals?.services?.importService
+        || deps.importService;
+
+      if (!importService || typeof importService.recheckCard !== 'function') {
+        return res.status(500).json({
+          error: 'ImportService route\'a enjekte edilmemiş',
+          code: 'IMPORT_SERVICE_MISSING',
+        });
+      }
+
+      // force=false ve bulkMode=false ise cooldown kontrolü
+      if (!force && !bulkMode) {
+        const cardRes = await db.pool.query(
+          `SELECT last_checked_at FROM live_cards_full WHERE id = $1 AND user_id = $2 LIMIT 1`,
+          [cardId, req.user.id]
         );
-        if (recent.rows[0].cnt > 0) {
-          return res.status(429).json({
-            success: false, status: 'ERROR', reason: 'recheck_cooldown',
-            reasonShort: 'Cooldown',
-            reasonLong: `Bu kart için son ${cooldownMinutes} dk içinde check yapılmış.`,
-          });
+        if (!cardRes.rowCount) {
+          return res.status(404).json({ error: 'Kart bulunamadı' });
+        }
+        const lastChecked = cardRes.rows[0].last_checked_at;
+        if (lastChecked) {
+          const cooldownMs = 60 * 60 * 1000; // 1 saat
+          const elapsed = Date.now() - new Date(lastChecked).getTime();
+          if (elapsed < cooldownMs) {
+            const hours = Math.ceil((cooldownMs - elapsed) / (60 * 60 * 1000));
+            return res.status(429).json({
+              success: false,
+              status: 'ERROR',
+              reason: 'recheck_cooldown',
+              reasonShort: 'Cooldown',
+              reasonLong: `Cooldown aktif. ${hours} saat sonra tekrar deneyin.`,
+            });
+          }
         }
       }
 
-      const effectiveUserId = card.user_id || req.user.id;
+      // NDJSON → tek JSON
+      const chunks = [];
+      const fakeRes = {
+        write(chunk) { chunks.push(String(chunk)); },
+        end() {},
+        setHeader() {},
+        flushHeaders() {},
+      };
 
-      let outcome = await tryLiveCheckViaCardChecker(
-        { ...card, id: card.id }, cardChecker,
-        { userId: effectiveUserId, bulkMode }
-      );
-
-      if (!outcome.success && outcome.reason === 'zero_auth_unsupported') {
-        const fallback = await tryLiveCheckWithAmount(
-          { ...card, id: card.id }, cardChecker,
-          { userId: effectiveUserId, amount: 1.2 }
-        );
-        if (fallback) outcome = fallback;
-      }
-
-      const response = normalizeBalanceResponse(outcome, 'live_check');
-      response.actedByAdmin = isAdmin && effectiveUserId !== req.user.id;
-      response.cardOwnerUserId = card.user_id || null;
-      res.json(response);
-    } catch (e) {
-      console.error('[RECHECK]', e.message);
-      const mapped = mapReason('provider_error', e.message);
-      res.status(500).json({
-        success: false, status: 'ERROR', reason: 'provider_error',
-        reasonShort: mapped.short, reasonLong: mapped.long, error: e.message,
+      await importService.recheckCard({
+        userId: req.user.id,
+        res: fakeRes,
+        cardId,
+        provider,
+        operation,
+        amount, 
+        fallbackToAuth
       });
+
+      const events = chunks
+        .join('')
+        .split('\n')
+        .filter(Boolean)
+        .map((l) => { try { return JSON.parse(l); } catch { return null; } })
+        .filter(Boolean);
+
+      const resultEvent = events.find((e) => e.type === 'result');
+      if (!resultEvent) {
+        return res.status(500).json({
+          success: false,
+          status: 'ERROR',
+          reason: 'no_result',
+          reasonShort: 'Sonuç yok',
+          reasonLong: 'Check tamamlandı ama sonuç üretilmedi.',
+        });
+      }
+      if (resultEvent.reason === 'card_not_found') {
+        return res.status(404).json(resultEvent);
+      }
+      return res.json({
+        ...resultEvent,
+        success: resultEvent.status === 'LIVE',
+        forced: force,
+      });
+    } catch (e) {
+      console.error('[RECHECK]', e);
+      res.status(500).json({ error: e.message || 'Recheck başarısız' });
     }
   });
 
+
+    // ============================================================
+  // DELETE /live-cards/:id
+  // Kullanıcı kendi kartını siler
+  // ============================================================
+  router.delete('/live-cards/:id', authMiddleware, async (req, res) => {
+    try {
+      const cardId = parseInt(req.params.id, 10);
+      if (!Number.isFinite(cardId) || cardId <= 0) {
+        return res.status(400).json({ error: 'Geçersiz kart ID' });
+      }
+
+      // Kullanıcı sadece kendi kartını silebilir (admin hepsini)
+      const isAdmin = req.user.role === 'admin';
+      const query = isAdmin
+        ? 'DELETE FROM live_cards_full WHERE id = $1 RETURNING id, pan'
+        : 'DELETE FROM live_cards_full WHERE id = $1 AND (user_id = $2 OR checked_by_user_id = $2) RETURNING id, pan';
+      const params = isAdmin ? [cardId] : [cardId, req.user.id];
+
+      const result = await db.pool.query(query, params);
+
+      if (!result.rowCount) {
+        return res.status(404).json({ error: 'Kart bulunamadı veya bu kullanıcıya ait değil' });
+      }
+
+      const deleted = result.rows[0];
+
+      // Audit log
+      try {
+        await dbService.auditEvent(
+          req.user.id,
+          'card.delete',
+          'live_card',
+          String(cardId),
+          {
+            panMasked: deleted.pan
+              ? `${String(deleted.pan).slice(0, 6)}****${String(deleted.pan).slice(-4)}`
+              : null,
+          }
+        );
+      } catch (_) {}
+
+      res.json({ success: true, deletedId: cardId });
+    } catch (e) {
+      console.error('[DELETE-CARD]', e);
+      res.status(500).json({ error: e.message || 'Kart silinemedi' });
+    }
+  });
   // ============================================================
   // POST /live-cards/bulk-recheck
   // ============================================================
   router.post('/live-cards/bulk-recheck', authMiddleware, async (req, res) => {
+    return res.status(410).json({ code: 'HOSTED_PAYMENT_REQUIRED', error: 'Toplu ham kart kontrolü kapalı.' });
     const { ids = [], filter = {}, bulkMode = true } = req.body || {};
     try {
       let targetQuery, targetParams;
@@ -1537,6 +1638,7 @@ module.exports = (deps) => {
   // POST /live-cards/:id/balance-check
   // ============================================================
   router.post('/live-cards/:id/balance-check', authMiddleware, async (req, res) => {
+    return res.status(410).json({ code: 'HOSTED_PAYMENT_REQUIRED', error: 'Kayıtlı ham kartla balance check kapalı.' });
     const { id } = req.params;
     const { amount = 1, refundAmount = null, provider: forcedProvider, operation = 'preauth' } = req.body || {};
     const isLiveCheck = operation === 'live_check';
@@ -1640,6 +1742,7 @@ module.exports = (deps) => {
   // POST /balance-check (raw card)
   // ============================================================
   router.post('/balance-check', authMiddleware, async (req, res) => {
+    return res.status(410).json({ code: 'HOSTED_PAYMENT_REQUIRED', error: 'Ham kartla balance check kapalı.' });
     const { card, amount, refundAmount = null, provider: forcedProvider, operation = 'preauth' } = req.body;
     if (!card) return res.status(400).json({ error: 'card gerekli' });
     const isLiveCheck = operation === 'live_check';
@@ -1724,6 +1827,7 @@ module.exports = (deps) => {
   // POST /charge
   // ============================================================
   router.post('/charge', authMiddleware, async (req, res) => {
+    return res.status(410).json({ code: 'HOSTED_PAYMENT_REQUIRED', error: 'Eski kart charge akışı kapalı. POS ekranında sağlayıcı tokenı veya enrollment kullanın.' });
     const {
       card, cardId, enrollmentId, amount,
       currency = 'USD',
@@ -1952,7 +2056,7 @@ module.exports = (deps) => {
   // ============================================================
   // POST /provider-transactions/:id/void
   // ============================================================
-  router.post('/provider-transactions/:id/void', authMiddleware, async (req, res) => {
+  router.post('/provider-transactions/:id/void', authMiddleware, requirePermission('payments.void'), async (req, res) => {
     const { id } = req.params;
     const user = req.user;
     try {
@@ -1963,12 +2067,11 @@ module.exports = (deps) => {
       if (!txn.provider_txn_id) return res.status(400).json({ error: 'Provider txn id yok' });
 
       const providerKey = normalizeProviderKey(txn.provider);
-      let result;
-      try {
-        result = await cardChecker.voidWithProvider(txn.provider_txn_id, providerKey, null, txn.amount);
-      } catch (e) {
-        return res.status(500).json({ error: e.message });
-      }
+      const result = await financeService.runBilledOperation({
+        userId: user.id, role: user.role, operation: 'void', referenceId: String(txn.id),
+        idempotencyKey: `operation-void-${String(req.get('Idempotency-Key') || req.requestId).slice(0, 90)}`,
+        execute: () => cardChecker.voidWithProvider(txn.provider_txn_id, providerKey, null, txn.amount),
+      });
 
       const success = !!result.success;
       const errorMsg = success ? null : (result.message || result.reason || 'void başarısız');
@@ -1993,14 +2096,14 @@ module.exports = (deps) => {
       res.json({ success, status: success ? 'voided' : 'error', method: result.method || null, error: errorMsg, txnId: txn.id });
     } catch (e) {
       console.error('[TXN-VOID]', e.message);
-      res.status(500).json({ error: e.message });
+      res.status(e.statusCode || 500).json({ code: e.code || null, error: e.message });
     }
   });
 
   // ============================================================
   // POST /provider-transactions/:id/capture
   // ============================================================
-  router.post('/provider-transactions/:id/capture', authMiddleware, async (req, res) => {
+  router.post('/provider-transactions/:id/capture', authMiddleware, requirePermission('payments.capture'), async (req, res) => {
     const { id } = req.params;
     const { amount } = req.body;
     const user = req.user;
@@ -2015,12 +2118,11 @@ module.exports = (deps) => {
       const captureAmount = amount || txn.amount;
       const providerKey = normalizeProviderKey(txn.provider);
 
-      let result;
-      try {
-        result = await cardChecker.captureWithProvider(txn.provider_txn_id, captureAmount, providerKey);
-      } catch (e) {
-        return res.status(500).json({ error: e.message });
-      }
+      const result = await financeService.runBilledOperation({
+        userId: user.id, role: user.role, operation: 'capture', referenceId: String(txn.id),
+        idempotencyKey: `operation-capture-${String(req.get('Idempotency-Key') || req.requestId).slice(0, 90)}`,
+        execute: () => cardChecker.captureWithProvider(txn.provider_txn_id, captureAmount, providerKey),
+      });
 
       const success = !!result.success;
       const captureId = result.transactionId || result.raw?.id || null;
@@ -2059,14 +2161,14 @@ module.exports = (deps) => {
       });
     } catch (e) {
       console.error('[TXN-CAPTURE]', e.message);
-      res.status(500).json({ error: e.message });
+      res.status(e.statusCode || 500).json({ code: e.code || null, error: e.message });
     }
   });
 
   // ============================================================
   // POST /provider-transactions/:id/refund
   // ============================================================
-  router.post('/provider-transactions/:id/refund', authMiddleware, async (req, res) => {
+  router.post('/provider-transactions/:id/refund', authMiddleware, requirePermission('payments.refund'), async (req, res) => {
     const { id } = req.params;
     const { amount, fullRefund } = req.body;
     const user = req.user;
@@ -2081,12 +2183,11 @@ module.exports = (deps) => {
       if (!refundAmount || refundAmount <= 0) return res.status(400).json({ error: 'Geçersiz refund amount' });
 
       const providerKey = normalizeProviderKey(txn.provider);
-      let result;
-      try {
-        result = await cardChecker.refundWithProvider(txn.provider_txn_id, refundAmount, providerKey);
-      } catch (e) {
-        return res.status(500).json({ error: e.message });
-      }
+      const result = await financeService.runBilledOperation({
+        userId: user.id, role: user.role, operation: 'refund', referenceId: String(txn.id),
+        idempotencyKey: `operation-refund-${String(req.get('Idempotency-Key') || req.requestId).slice(0, 90)}`,
+        execute: () => cardChecker.refundWithProvider(txn.provider_txn_id, refundAmount, providerKey),
+      });
 
       const success = !!result.success;
       const refundId = result.transactionId || result.raw?.id || null;
@@ -2132,7 +2233,7 @@ module.exports = (deps) => {
       });
     } catch (e) {
       console.error('[TXN-REFUND]', e.message);
-      res.status(500).json({ error: e.message });
+      res.status(e.statusCode || 500).json({ code: e.code || null, error: e.message });
     }
   });
 

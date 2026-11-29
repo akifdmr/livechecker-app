@@ -74,6 +74,27 @@ async function wrap<T>(p: Promise<{ data: T }>): Promise<T> {
 export const posApi = {
   providers: () => wrap<{ providers: any[] }>(api.get('/pos/providers')),
 
+  poyntSetup: () => wrap<any>(api.get('/pos/poynt/setup')),
+
+  poyntAuthorize: () => wrap<{ authorizationUrl: string }>(api.post('/pos/poynt/authorize')),
+
+  poyntSelectTerminal: (deviceId: string) =>
+    wrap(api.post('/pos/poynt/terminal', { deviceId })),
+
+  hostedToken: () => wrap<{ accessToken: string; environment: string; accountName?: string }>(
+    api.post('/pos/providers/globalpayments-genius/hosted-token')
+  ),
+
+  authorizeHostedConfig: (providerKey: string) =>
+    wrap<{ apiLoginId: string; clientKey: string; environment: string }>(
+      api.get(`/pos/providers/${encodeURIComponent(providerKey)}/authorize-hosted-config`)
+    ),
+
+  cloverHostedConfig: (providerKey: string) =>
+    wrap<{ publicKey: string; merchantId: string; environment: string }>(
+      api.get(`/pos/providers/${encodeURIComponent(providerKey)}/clover-hosted-config`)
+    ),
+
   enrollments: () => wrap<{ enrollments: any[] }>(api.get('/pos/enrollments')),
 
   createEnrollment: (payload: any) =>
@@ -82,8 +103,33 @@ export const posApi = {
   updateEnrollment: (id: number, payload: any) =>
     wrap(api.patch(`/pos/enrollments/${id}`, payload)),
 
+  enrollmentBankAccounts: (id: number) =>
+    wrap<{ accounts: any[] }>(api.get(`/pos/enrollments/${id}/bank-accounts`)),
+  linkEnrollmentBankAccount: (id: number, bankAccountId: number) =>
+    wrap(api.post(`/pos/enrollments/${id}/bank-accounts`, { bankAccountId })),
+  unlinkEnrollmentBankAccount: (id: number, bankAccountId: number) =>
+    wrap(api.delete(`/pos/enrollments/${id}/bank-accounts/${bankAccountId}`)),
+  creditApplications: (id: number) =>
+    wrap<{ applications: any[] }>(api.get(`/pos/enrollments/${id}/credit-applications`)),
+  createCreditApplication: (id: number, payload: any) =>
+    wrap(api.post(`/pos/enrollments/${id}/credit-applications`, payload)),
+  updateCreditApplication: (id: number, payload: any) =>
+    wrap(api.patch(`/pos/credit-applications/${id}`, payload)),
+
   pay: (payload: any) =>
     wrap(api.post('/pos/payments', payload)),
+
+  paypalCheckout: (payload: { providerKey: string; amount: number; currency: string }) =>
+    wrap<{ orderId: string; checkoutUrl: string }>(api.post('/payments/paypal/checkout-session', payload)),
+
+  paypalCapture: (orderId: string, providerKey = 'paypal', payerId?: string) =>
+    wrap(api.post('/payments/paypal/capture', { orderId, providerKey, payerId })),
+
+  kurvPaymentRequest: (payload: { providerKey: string; amount: number; currency: string; customerFirstName: string; customerLastName?: string; email: string; referenceNumber?: string }) =>
+    wrap<{ provider: string; transactionId: string; checkoutUrl: string; status: string; internalTransactionId?: number }>(api.post('/payments/kurv/payment-requests', payload)),
+
+  kurvPaymentStatus: (transactionId: string, providerKey = 'kurv') =>
+    wrap<{ provider: string; transactionId: string; status: string; paymentDate?: string | null; amount?: number | null; currency?: string | null }>(api.get(`/payments/kurv/payment-requests/${encodeURIComponent(transactionId)}`, { params: { providerKey } })),
 
   transactions: (limit = 100) =>
     wrap<{ transactions: any[] }>(api.get('/pos/transactions', { params: { limit } })),

@@ -67,6 +67,7 @@ services:
     environment:
       ASPNETCORE_ENVIRONMENT: Production
       ASPNETCORE_URLS: http://+:5001
+      PORT: 5001
       NODE_API_URL: http://api:3000
       SIGNALR_INTERNAL_SECRET: ${SIGNALR_INTERNAL_SECRET:?Set SIGNALR_INTERNAL_SECRET in the project .env file}
       SIGNALR_ALLOWED_ORIGINS: ${WEB_ORIGIN:-http://localhost:8080}

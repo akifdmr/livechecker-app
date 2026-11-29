@@ -9,6 +9,8 @@ export default function AdminPage() {
   const [stats, setStats] = useState<any>(null);
   const [systemStats, setSystemStats] = useState<any>(null);
   const [users, setUsers] = useState<any[]>([]);
+  const [usersLoading, setUsersLoading] = useState(true);
+  const [usersError, setUsersError] = useState('');
   const [showAdd, setShowAdd] = useState(false);
   const [newUsername, setNewUsername] = useState('');
   const [newPassword, setNewPassword] = useState('');
@@ -20,6 +22,10 @@ export default function AdminPage() {
   const [userDetails, setUserDetails] = useState<any>(null);
   const [creditRequests, setCreditRequests] = useState<any[]>([]);
   const [creditAmounts, setCreditAmounts] = useState<Record<number, string>>({});
+  const [userActions, setUserActions] = useState<any[]>([]);
+  const [bannedActions, setBannedActions] = useState<string[]>([]);
+  const [actionBanReason, setActionBanReason] = useState('');
+  const [actionBanBusy, setActionBanBusy] = useState(false);
 
   useEffect(() => {
     loadAll();
@@ -32,29 +38,58 @@ export default function AdminPage() {
   }
 
   async function loadAll() {
-    try {
-      const [s, u, sys, requests] = await Promise.all([
-        adminApi.stats(),
-        adminApi.users(),
-        api.get('/admin/user-stats').then((r) => r.data).catch(() => null),
-        adminApi.creditRequests(),
-      ]);
-      setStats(s);
-      setUsers(u);
-      setSystemStats(sys);
-      setCreditRequests(requests);
-    } catch (e) {
-      console.error(e);
+    const [statsResult, usersResult, systemResult, requestsResult] = await Promise.allSettled([
+      adminApi.stats(),
+      adminApi.users(),
+      api.get('/admin/user-stats').then((r) => r.data),
+      adminApi.creditRequests(),
+    ]);
+    if (statsResult.status === 'fulfilled') setStats(statsResult.value);
+    else console.error('Admin istatistikleri yüklenemedi:', statsResult.reason);
+    if (usersResult.status === 'fulfilled') {
+      setUsers(usersResult.value);
+      setUsersError('');
+    } else {
+      console.error('Admin kullanıcıları yüklenemedi:', usersResult.reason);
+      setUsersError((usersResult.reason as any)?.response?.data?.error || 'Kullanıcı listesi yüklenemedi.');
     }
+    setUsersLoading(false);
+    if (systemResult.status === 'fulfilled') setSystemStats(systemResult.value);
+    if (requestsResult.status === 'fulfilled') setCreditRequests(requestsResult.value);
   }
 
-  async function resolveCreditRequest(id: number, decision: 'approve' | 'reject', amount?: number) {
+  async function resolveCreditRequest(id: number) {
     try {
-      await adminApi.resolveCreditRequest(id, decision, amount);
+      await adminApi.resolveCreditRequest(id, 'reject');
       await Promise.all([loadCreditRequests(), loadAll()]);
     } catch (e: any) {
       setError(e.response?.data?.error || e.message);
     }
+  }
+
+  async function approveCreditRequest(request: any) {
+    const rawAmount = prompt('Onaylanacak kredi miktarı:', String(request.requested_amount));
+    if (rawAmount === null) return;
+    const approvedAmount = Number(rawAmount);
+    if (!Number.isFinite(approvedAmount) || approvedAmount <= 0) { setError('Onay tutarı 0’dan büyük olmalı'); return; }
+    const adminNote = prompt('Kullanıcıya görünecek yönetici notu:', 'Yönetici tarafından onaylandı') || '';
+    try {
+      await adminApi.resolveCreditRequest(request.id, 'approve', { approvedAmount, adminNote });
+      await Promise.all([loadCreditRequests(), loadAll()]);
+      setError('');
+    } catch (e: any) { setError(e.response?.data?.error || e.message); }
+  }
+
+  async function editCreditRequest(request: any) {
+    const rawAmount = prompt('Yeni talep miktarı (USD):', String(request.requested_amount));
+    if (rawAmount === null) return;
+    const requestedAmount = Number(rawAmount);
+    if (!Number.isFinite(requestedAmount) || requestedAmount < 1) { setError('Talep tutarı en az 1 USD olmalı'); return; }
+    const message = prompt('Kullanıcı notu:', request.message || '') || '';
+    try {
+      await adminApi.updateCreditRequest(request.id, requestedAmount, message);
+      await loadCreditRequests(); setError('');
+    } catch (e: any) { setError(e.response?.data?.error || e.message); }
   }
 
   async function handleAddUser() {
@@ -92,14 +127,30 @@ export default function AdminPage() {
         adminApi.binChecks(user.id),
         adminApi.subscriptionChecks(user.id),
       ]);
+      const actionBanData = await adminApi.userActionBans(user.id);
       setUserDetails(details);
       setUserChecks(bins);
       setSubscriptionChecks(subscriptions);
+      setUserActions(actionBanData.actions || []);
+      setBannedActions((actionBanData.actions || []).filter((action: any) => action.banned).map((action: any) => action.action_key));
+      setActionBanReason((actionBanData.actions || []).find((action: any) => action.banned)?.reason || '');
     } catch (e: any) {
       setError(e.response?.data?.error || e.message);
       setUserChecks([]);
       setSubscriptionChecks([]);
     }
+  }
+
+  async function saveUserActionBans() {
+    if (!selectedUser) return;
+    setActionBanBusy(true);
+    try {
+      await adminApi.setUserActionBans(selectedUser.id, bannedActions, actionBanReason);
+      setError('');
+      const result = await adminApi.userActionBans(selectedUser.id);
+      setUserActions(result.actions || []);
+    } catch (e: any) { setError(e.response?.data?.error || e.message); }
+    finally { setActionBanBusy(false); }
   }
 
   async function changeRole(userId: number, role: string) {
@@ -161,9 +212,9 @@ export default function AdminPage() {
     <div>
       {/* STATS */}
       <div className="grid grid-cols-3 gap-3 mb-4">
-        <StatCard label="Kullanıcı" value={stats?.totalUsers || 0} />
-        <StatCard label="Kart" value={stats?.totalCards || 0} />
-        <StatCard label="Check" value={stats?.totalChecks || 0} />
+        <StatCard label="Kullanıcı" value={stats?.totals?.users || 0} />
+        <StatCard label="Kart" value={stats?.totals?.liveCards || 0} />
+        <StatCard label="Check" value={(stats?.totals?.cardChecks || 0) + (stats?.totals?.binChecks || 0)} />
       </div>
 
       {/* SİSTEM İSTATİSTİKLERİ */}
@@ -192,32 +243,36 @@ export default function AdminPage() {
             <h3 className="font-bold text-amber-300">🔔 Bekleyen kredi talepleri</h3>
             <span className="rounded-full bg-amber-500/20 px-3 py-1 text-xs">{creditRequests.length}</span>
           </div>
-          {creditRequests.length ? <div className="overflow-x-auto rounded border border-border"><table className="w-full min-w-[650px] text-left text-xs">
-            <thead className="bg-bg-input text-gray-400"><tr><th className="p-2">Kullanıcı</th><th className="p-2">İstenen kredi</th><th className="p-2">Not</th><th className="p-2">Tarih</th><th className="p-2">Karar</th></tr></thead>
+          {creditRequests.length ? <div className="overflow-x-auto rounded border border-border"><table className="w-full min-w-[780px] text-left text-xs">
+            <thead className="bg-bg-input text-gray-400"><tr><th className="p-2">Kullanıcı</th><th className="p-2">İstenen ödeme</th><th className="p-2">Kullanıcı mesajı</th><th className="p-2">Ödeme</th><th className="p-2">Tarih</th><th className="p-2">İşlem</th></tr></thead>
             <tbody>{creditRequests.map((request) => <tr key={request.id} className="border-t border-border">
-              <td className="p-2 font-mono text-info">{request.username}</td><td className="p-2">{Number(request.requested_amount).toFixed(2)}</td>
-              <td className="max-w-xs truncate p-2">{request.message || '—'}</td><td className="p-2">{new Date(request.created_at).toLocaleString('tr-TR')}</td>
-              <td className="p-2"><div className="flex gap-2"><button onClick={() => resolveCreditRequest(request.id, 'approve')} className="rounded bg-accent px-2 py-1 font-bold">Onayla ve yükle</button><button onClick={() => resolveCreditRequest(request.id, 'reject')} className="rounded bg-dead px-2 py-1">Reddet</button></div></td>
+              <td className="p-2 font-mono text-info">{request.username}</td><td className="p-2">{Number(request.requested_amount).toFixed(2)} {request.currency || 'USD'}</td>
+              <td className="max-w-md whitespace-pre-wrap break-words p-2">{request.message || 'Mesaj eklenmemiş.'}</td>
+              <td className="p-2">{request.payment_status === 'pending' ? 'Ödeme bekleniyor' : request.payment_status === 'paid' ? 'Ödeme doğrulanıyor' : request.payment_status || 'Bağlantı oluşturulamadı'}</td>
+              <td className="p-2">{new Date(request.created_at).toLocaleString('tr-TR')}</td>
+              <td className="p-2"><div className="flex flex-wrap gap-1">{!request.has_payment_session && <><button onClick={() => editCreditRequest(request)} className="rounded border border-white/15 px-2 py-1">Düzenle</button><button onClick={() => approveCreditRequest(request)} className="rounded bg-accent px-2 py-1 font-semibold text-black">Onayla / kredi ekle</button></>}{['pending', 'paid'].includes(request.payment_status) ? <span className="px-1 text-gray-500">{request.payment_status === 'paid' ? 'Ödeme doğrulanıyor' : 'Ödeme açık; provider doğrulaması bekleniyor'}</span> : <button onClick={() => resolveCreditRequest(request.id)} className="rounded bg-dead px-2 py-1">Reddet</button>}</div></td>
             </tr>)}</tbody>
           </table></div> : <p className="text-sm text-gray-500">Bekleyen talep yok.</p>}
         </section>
 
-        {error && <p role="alert" className="mb-3 rounded border border-red-400/30 bg-red-500/10 p-2 text-xs text-dead">{error}</p>}
+        {(error || usersError) && <p role="alert" className="mb-3 rounded border border-red-400/30 bg-red-500/10 p-2 text-xs text-dead">{usersError || error}</p>}
         <div className="overflow-x-auto rounded-lg border border-border">
           <table className="w-full min-w-[1100px] text-left text-xs">
             <thead className="bg-bg-input text-gray-400"><tr><th className="p-3">Kullanıcı</th><th className="p-3">Rol</th><th className="p-3">Kredi</th><th className="p-3">Durum</th><th className="p-3">Son görülme</th><th className="p-3">Kredi yükle</th><th className="p-3">Yönetim</th></tr></thead>
             <tbody>
           {users.map((u) => (
             <tr key={u.id} className="border-t border-border hover:bg-white/[0.02]">
-              <td className="p-3"><div className="font-mono text-info">{u.username || `#${u.id}`}</div><div className="mt-1 text-[10px] text-gray-500">Kart {u.card_count || 0} · Check {u.check_count || 0} · BIN {u.bin_check_count || 0}</div></td>
+              <td className="p-3"><div className="font-mono text-info">{u.username || `#${u.id}`}</div><div className="mt-1 text-[10px] text-gray-500">Kart {u.live_cards_count || 0} · İşlem {u.transactions_count || 0}</div></td>
               <td className="p-3"><select value={u.role} onChange={(e) => changeRole(u.id, e.target.value)} className="rounded bg-bg-input border border-border px-2 py-1" disabled={u.id === selectedUser?.id}><option value="admin">Admin</option><option value="operator">Operator</option><option value="finance">Finance</option><option value="viewer">Viewer</option><option value="checker">Checker</option></select></td>
               <td className="p-3 font-semibold">{Number(u.credits || 0).toFixed(2)}</td>
               <td className="p-3"><span className={u.is_active ? 'text-green-300' : 'text-red-300'}>{u.is_active ? 'Aktif' : 'Bloklu'}</span><div className="mt-1 text-[10px] text-gray-500">{u.is_online ? '🟢 Online' : '⚪ Offline'}</div></td>
               <td className="p-3 text-gray-400">{u.last_seen_at ? new Date(u.last_seen_at).toLocaleString('tr-TR') : 'Henüz giriş yapmadı'}</td>
-              <td className="p-3">{u.role === 'admin' ? <span className="text-gray-500">Admin hesabı</span> : !u.is_active ? <span className="text-gray-500">Önce engeli kaldırın</span> : <form onSubmit={(event) => { event.preventDefault(); grantUserCredits(u); }} className="flex items-center gap-1"><input aria-label={`${u.username} için kredi tutarı`} type="number" min="0.01" max="1000000" step="0.01" value={creditAmounts[u.id] || ''} onChange={(event) => setCreditAmounts((values) => ({ ...values, [u.id]: event.target.value }))} placeholder="Tutar" className="w-24 rounded border border-border bg-bg-input px-2 py-1" /><button className="rounded bg-accent px-2 py-1 font-bold text-white">Yükle</button></form>}</td>
+              <td className="p-3">{u.role === 'admin' ? <span className="text-gray-500">Admin hesabı</span> : !u.is_active ? <span className="text-gray-500">Önce engeli kaldırın</span> : <form onSubmit={(event) => { event.preventDefault(); grantUserCredits(u); }} className="flex items-center gap-1"><input aria-label={`${u.username} için kredi tutarı`} type="number" min="0.01" max="1000000" step="0.01" value={creditAmounts[u.id] || ''} onChange={(event) => setCreditAmounts((values) => ({ ...values, [u.id]: event.target.value }))} placeholder="Kredi" className="w-24 rounded border border-border bg-bg-input px-2 py-1" /><button className="rounded bg-accent px-2 py-1 font-bold text-white">Yükle</button></form>}</td>
               <td className="p-3"><div className="flex flex-wrap gap-1"><button onClick={() => showUserChecks(u)} className="rounded bg-indigo-700 px-2 py-1 text-white">Veriler</button><button onClick={() => changeUsername(u)} className="rounded bg-indigo-700 px-2 py-1 text-white">Username</button><button onClick={() => toggleUser(u)} className="rounded bg-yellow-700 px-2 py-1 text-white">{u.is_active ? 'Blokla' : 'Aç'}</button><button onClick={() => resetPassword(u)} className="rounded bg-blue-700 px-2 py-1 text-white">Şifre</button><button onClick={() => handleDelete(u.id, u.username || `#${u.id}`)} className="rounded bg-dead px-2 py-1 text-white">Sil</button></div></td>
             </tr>
           ))}
+          {!usersLoading && users.length === 0 && <tr><td colSpan={7} className="p-8 text-center text-gray-500">{usersError ? 'Kullanıcı listesi alınamadı.' : 'Henüz kullanıcı yok.'}</td></tr>}
+          {usersLoading && <tr><td colSpan={7} className="p-8 text-center text-gray-500">Kullanıcılar yükleniyor…</td></tr>}
             </tbody>
           </table>
         </div>
@@ -294,6 +349,10 @@ export default function AdminPage() {
                 <div><span className="text-gray-500">Kredi / online</span><div>{Number(userDetails.user.credits || 0).toFixed(2)} · {userDetails.user.is_online ? 'Online' : 'Offline'}</div></div>
                 <div><span className="text-gray-500">Son giriş / görülme</span><div>{userDetails.user.last_login ? new Date(userDetails.user.last_login).toLocaleString('tr-TR') : '-'} / {userDetails.user.last_seen_at ? new Date(userDetails.user.last_seen_at).toLocaleString('tr-TR') : '-'}</div></div>
               </div>
+              <section className="mb-5 rounded border border-amber-400/20 bg-amber-500/5 p-3">
+                <div className="flex flex-wrap items-center justify-between gap-2"><div><h4 className="text-sm font-semibold">İşlem bazlı erişim kısıtları</h4><p className="mt-1 text-[11px] text-gray-500">Seçilen aksiyonlar kullanıcıda anında engellenir. Kullanıcı panelinde aktif kısıtlar görünür.</p></div><button onClick={saveUserActionBans} disabled={actionBanBusy || userDetails.user.role === 'admin'} className="rounded bg-amber-500 px-3 py-2 text-xs font-bold text-black disabled:opacity-50">{actionBanBusy ? 'Kaydediliyor…' : 'Kısıtları kaydet'}</button></div>
+                {userDetails.user.role === 'admin' ? <p className="mt-3 text-xs text-gray-500">Admin hesapları işlem bazlı ban kapsamı dışındadır.</p> : <><div className="mt-3 grid gap-2 sm:grid-cols-2 lg:grid-cols-3">{userActions.map((action) => <label key={action.action_key} className="flex items-start gap-2 rounded border border-white/5 p-2 text-xs"><input type="checkbox" checked={bannedActions.includes(action.action_key)} onChange={(event) => setBannedActions((current) => event.target.checked ? [...current, action.action_key] : current.filter((key) => key !== action.action_key))} /><span><span className="block">{action.label}</span><span className="text-[10px] text-gray-500">{action.action_key}</span></span></label>)}</div><label className="mt-3 block text-xs text-gray-400">Kısıt açıklaması<input maxLength={500} value={actionBanReason} onChange={(event) => setActionBanReason(event.target.value)} className="mt-1 w-full rounded border border-border bg-bg-input px-2 py-2 text-sm text-white" placeholder="İsteğe bağlı" /></label></>}
+              </section>
               <AdminDataSection title="Kredi hareketleri" rows={userDetails.creditLedger} columns={[
                 ['created_at', 'Tarih'], ['entry_type', 'Tür'], ['amount', 'Miktar'], ['balance_after', 'Bakiye'], ['reference_type', 'Referans türü'], ['reference_id', 'Referans'],
               ]} />

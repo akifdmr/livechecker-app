@@ -1,0 +1,138 @@
+{
+  "info": {
+    "name": "Manager - GoDaddy Poynt Terminal",
+    "description": "Poynt kurulumu ve terminal API istekleri. OAuth yetkilendirmesi tarayıcıda tamamlanır. Sale isteği gerçek terminal işlemi başlatabilir; canlı merchant üzerinde deneme yapmayın.",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "auth": {
+    "type": "bearer",
+    "bearer": [
+      { "key": "token", "value": "{{token}}", "type": "string" }
+    ]
+  },
+  "variable": [
+    { "key": "baseUrl", "value": "http://localhost:3000/api" },
+    { "key": "appOrigin", "value": "https://your-app.example" },
+    { "key": "username", "value": "" },
+    { "key": "password", "value": "" },
+    { "key": "token", "value": "" },
+    { "key": "deviceId", "value": "" },
+    { "key": "amount", "value": "1.00" },
+    { "key": "currency", "value": "USD" }
+  ],
+  "item": [
+    {
+      "name": "Connection and setup",
+      "item": [
+        {
+          "name": "API health",
+          "request": {
+            "method": "GET",
+            "auth": { "type": "noauth" },
+            "url": "{{baseUrl}}/health",
+            "description": "Checks API and database readiness. Does not contact Poynt."
+          }
+        },
+        {
+          "name": "Login (save bearer token)",
+          "request": {
+            "method": "POST",
+            "auth": { "type": "noauth" },
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"username\": \"{{username}}\",\n  \"password\": \"{{password}}\"\n}",
+              "options": { "raw": { "language": "json" } }
+            },
+            "url": "{{baseUrl}}/auth/login"
+          },
+          "event": [{
+            "listen": "test",
+            "script": {
+              "type": "text/javascript",
+              "exec": [
+                "if (pm.response.code === 200) {",
+                "  const body = pm.response.json();",
+                "  if (body.token) pm.collectionVariables.set('token', body.token);",
+                "}"
+              ]
+            }
+          }]
+        },
+        {
+          "name": "Get Poynt setup",
+          "request": {
+            "method": "GET",
+            "header": [{ "key": "Origin", "value": "{{appOrigin}}" }],
+            "url": "{{baseUrl}}/pos/poynt/setup",
+            "description": "Returns whether Poynt is configured and the authorized merchant's discovered terminal list."
+          }
+        },
+        {
+          "name": "Start merchant authorization",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Origin", "value": "{{appOrigin}}" }],
+            "url": "{{baseUrl}}/pos/poynt/authorize",
+            "description": "Requires an HTTPS appOrigin. Open the returned authorizationUrl in a browser, sign in to GoDaddy Poynt, and authorize the merchant. The OAuth callback is a browser redirect and cannot be completed by sending a standalone Postman request."
+          }
+        },
+        {
+          "name": "Select discovered terminal",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"deviceId\": \"{{deviceId}}\"\n}",
+              "options": { "raw": { "language": "json" } }
+            },
+            "url": "{{baseUrl}}/pos/poynt/terminal",
+            "description": "Use a deviceId returned by Get Poynt setup. If only one terminal was discovered, it is selected automatically."
+          }
+        }
+      ]
+    },
+    {
+      "name": "Terminal actions (may contact a real terminal)",
+      "item": [
+        {
+          "name": "Start sale",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"providerKey\": \"poynt-terminal\",\n  \"operation\": \"sale\",\n  \"paymentMethodId\": \"{{deviceId}}\",\n  \"amount\": {{amount}},\n  \"currency\": \"{{currency}}\"\n}",
+              "options": { "raw": { "language": "json" } }
+            },
+            "url": "{{baseUrl}}/pos/payments",
+            "description": "Starts a terminal sale and can charge a customer. Only run against an authorized test merchant and test terminal. Card entry stays on the Poynt terminal; do not send card details in this request."
+          }
+        },
+        {
+          "name": "Start preauthorization",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"providerKey\": \"poynt-terminal\",\n  \"operation\": \"preauth\",\n  \"paymentMethodId\": \"{{deviceId}}\",\n  \"amount\": {{amount}},\n  \"currency\": \"{{currency}}\"\n}",
+              "options": { "raw": { "language": "json" } }
+            },
+            "url": "{{baseUrl}}/pos/payments",
+            "description": "Starts a terminal preauthorization. Use only with an authorized test merchant and test terminal."
+          }
+        },
+        {
+          "name": "List my POS transactions",
+          "request": {
+            "method": "GET",
+            "url": "{{baseUrl}}/pos/transactions?limit=20",
+            "description": "Requires payments.view permission."
+          }
+        }
+      ]
+    }
+  ]
+}

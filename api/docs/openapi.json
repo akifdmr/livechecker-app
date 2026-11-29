@@ -3,13 +3,19 @@
   "info": {
     "title": "LiveChecker API",
     "version": "1.0.0",
-    "description": "Kimlik doğrulama, servis durumu, salt BIN metadata ve Stripe hosted Checkout oturumu uçları. Kart verisi bu API'ye gönderilmez."
+    "description": "Kimlik doğrulama, servis durumu, BIN metadata ve sağlayıcı tokenı kullanan POS ödeme uçları. Ham kart numarası veya CVV kabul edilmez."
   },
   "servers": [{ "url": "/", "description": "Bu API sunucusu" }],
   "tags": [
     { "name": "Auth", "description": "Oturum açma ve mevcut kullanıcı" },
     { "name": "System", "description": "Servis sağlık ve durum bilgileri" },
-    { "name": "BIN metadata", "description": "Tek bir BIN için salt metadata sorgusu" }
+    { "name": "BIN metadata", "description": "Tek bir BIN için salt metadata sorgusu" },
+    { "name": "POS providers", "description": "Token tabanlı POS provider seçimi ve enrollment" },
+    { "name": "POS payments", "description": "Provider anahtarıyla sale, preauth, capture, refund, void ve durum sorgusu" },
+    { "name": "Kurv hosted payments", "description": "Kurv'un API anahtarıyla açılan hosted ödeme istekleri; kart girişi Kurv sayfasında kalır." },
+    { "name": "Enrollment relationships", "description": "Enrollment sahibine ait banka hesapları ve kredi kartı başvuru takibi." },
+    { "name": "Hosted checkout", "description": "Sağlayıcıların hosted checkout akışları. Deneme çağrıları sandbox API anahtarıyla yapılmalıdır." },
+    { "name": "Processor tests", "description": "Ödeme almayan sağlayıcı kimlik doğrulama kontrolleri." }
   ],
   "paths": {
     "/health": {
@@ -87,13 +93,383 @@
           "503": { "description": "Stripe provider etkin değil" }
         }
       }
+    },
+    "/pos/providers": {
+      "get": {
+        "tags": ["POS providers"],
+        "summary": "Etkin token tabanlı POS provider'larını listeler",
+        "description": "Global Payments Genius burada yalnızca provider factory tarafından POS için etkinleştirildiyse görünür. Genius `PMT_` tokenı ister. Bu liste ham kartla kontrol akışını etkilemez.",
+        "security": [{ "bearerAuth": [] }],
+        "responses": {
+          "200": { "description": "POS provider listesi", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/PosProvidersResponse" } } } },
+          "401": { "description": "Oturum geçersiz" },
+          "403": { "description": "providers.view izni gerekli" }
+        }
+      }
+    },
+    "/pos/providers/{providerKey}/test": {
+      "post": {
+        "tags": ["Processor tests"],
+        "summary": "Authorize.Net bağlantı kimlik bilgilerini sınar",
+        "description": "Authorize.Net authenticateTestRequest çağrısıdır; sale, preauthorization veya kart tokenı göndermez. Her Authorize.Net provider key'ini ayrı ayrı deneyin.",
+        "security": [{ "bearerAuth": [] }],
+        "parameters": [{ "name": "providerKey", "in": "path", "required": true, "schema": { "type": "string", "example": "mykanos" } }],
+        "responses": {
+          "200": { "description": "Kimlik bilgileri sağlayıcı tarafından doğrulandı", "content": { "application/json": { "schema": { "type": "object", "properties": { "success": { "type": "boolean" }, "provider": { "type": "string" }, "environment": { "type": "string", "enum": ["sandbox", "production"] }, "code": { "type": "string" } } } } } },
+          "403": { "description": "Yalnızca yönetici kullanabilir" },
+          "404": { "description": "Provider etkin değil veya bulunamadı" },
+          "409": { "description": "Provider kapalı" },
+          "422": { "description": "Authorize.Net kimlik bilgilerini reddetti" },
+          "502": { "description": "Authorize.Net API erişim hatası" }
+        }
+      }
+    },
+    "/pos/providers/{providerKey}/authorize-hosted-config": {
+      "get": {
+        "tags": ["POS providers"],
+        "summary": "AcceptUI hosted form için public ayarları döndürür",
+        "description": "Yalnızca API Login ID, public Client Key ve ortamı döndürür. Transaction Key sunucuda kalır.",
+        "security": [{ "bearerAuth": [] }],
+        "parameters": [{ "name": "providerKey", "in": "path", "required": true, "schema": { "type": "string", "example": "mykanos" } }],
+        "responses": {
+          "200": { "description": "Authorize.Net AcceptUI public yapılandırması", "content": { "application/json": { "schema": { "type": "object", "properties": { "apiLoginId": { "type": "string" }, "clientKey": { "type": "string" }, "environment": { "type": "string", "enum": ["sandbox", "production"] } } } } } },
+          "401": { "description": "Oturum geçersiz" }, "403": { "description": "payments.sale veya payments.preauth izni gerekli" },
+          "409": { "description": "Provider etkin değil veya kullanıcı için varsayılan seçilmemiş" }, "503": { "description": "Hosted tokenization yapılandırılmamış" }
+        }
+      }
+    },
+    "/charge/providers": {
+      "get": {
+        "tags": ["POS providers"],
+        "summary": "Yapılandırılmış processor listesini ve kullanılabilirlik durumunu getirir",
+        "description": "Yapılandırılmış yönetilen processor ayarlarını listeler; bu uç yalnızca yapılandırma durumunu gösterir, ödeme başlatmaz. POS ödeme testlerinde /pos/providers listesindeki provider key kullanılır. Kurv hosted testleri ayrı Kurv hosted payments yollarındadır.",
+        "security": [{ "bearerAuth": [] }],
+        "responses": { "200": { "description": "Yapılandırılmış processorlar ve aktiflik bilgisi" }, "401": { "description": "Oturum geçersiz" } }
+      }
+    },
+    "/pos/enrollments": {
+      "get": {
+        "tags": ["POS providers"],
+        "summary": "Kendi ödeme token enrollment kayıtlarını listeler",
+        "security": [{ "bearerAuth": [] }],
+        "responses": {
+          "200": { "description": "Maskeli enrollment listesi", "content": { "application/json": { "schema": { "type": "object", "properties": { "enrollments": { "type": "array", "items": { "$ref": "#/components/schemas/Enrollment" } } } } } } },
+          "401": { "description": "Oturum geçersiz" },
+          "403": { "description": "enrollments.view izni gerekli" }
+        }
+      },
+      "post": {
+        "tags": ["POS providers"],
+        "summary": "Sağlayıcı tarafından üretilmiş ödeme tokenını enrollment olarak kaydeder",
+        "description": "Global Payments Genius tek kullanımlık tokenı enrollment olarak kabul etmez. Genius için POS hosted formunu kullanın. Diğer sağlayıcılarda yalnızca sağlayıcı tokenı gönderin; ham kart numarası veya CVV göndermeyin.",
+        "security": [{ "bearerAuth": [] }],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/EnrollmentCreateRequest" }, "examples": { "providerToken": { "summary": "Provider-issued reusable token enrollment", "value": { "provider": "provider-key", "externalPaymentMethodId": "TOKEN_FROM_PROVIDER", "brand": "VISA", "last4": "4242", "status": "active" } } } } } },
+        "responses": {
+          "201": { "description": "Enrollment oluşturuldu; token yanıt içinde gizlenir", "content": { "application/json": { "schema": { "type": "object", "properties": { "enrollment": { "$ref": "#/components/schemas/Enrollment" } } } } } },
+          "400": { "description": "Provider veya token geçersiz" },
+          "401": { "description": "Oturum geçersiz" },
+          "403": { "description": "enrollments.manage izni gerekli" }
+        }
+      }
+    },
+    "/pos/providers/globalpayments-genius/hosted-token": {
+      "post": {
+        "tags": ["POS providers"],
+        "summary": "Global Payments Drop-In UI için kısıtlı oturum tokenı üretir",
+        "description": "Yalnızca 10 dakika geçerli `PMT_POST_Create_Single` izni döner. App Key sunucuda kalır; yanıtı önbelleğe almayın veya loglamayın.",
+        "security": [{ "bearerAuth": [] }],
+        "responses": {
+          "200": { "description": "Hosted UI oturum ayarları", "headers": { "Cache-Control": { "schema": { "type": "string", "example": "no-store" } } }, "content": { "application/json": { "schema": { "type": "object", "required": ["accessToken", "environment"], "properties": { "accessToken": { "type": "string" }, "environment": { "type": "string", "enum": ["sandbox", "production"] }, "accountName": { "type": "string" } } } } } },
+          "401": { "description": "Oturum geçersiz" },
+          "403": { "description": "payments.sale veya payments.preauth izni gerekli" },
+          "409": { "description": "Global Payments Genius kullanıcı için varsayılan provider değil" },
+          "503": { "description": "Global Payments tokenization erişilemiyor" }
+        }
+      }
+    },
+    "/pos/enrollments/{id}": {
+      "patch": {
+        "tags": ["POS providers"],
+        "summary": "Kendi enrollment kaydının maskelenebilir alanlarını günceller",
+        "security": [{ "bearerAuth": [] }],
+        "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "integer", "minimum": 1 } }],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/EnrollmentUpdateRequest" } } } },
+        "responses": { "200": { "description": "Enrollment güncellendi" }, "400": { "description": "Alanlar geçersiz" }, "401": { "description": "Oturum geçersiz" }, "404": { "description": "Enrollment bulunamadı" } }
+      }
+    },
+    "/pos/enrollments/{id}/bank-accounts": {
+      "get": {
+        "tags": ["Enrollment relationships"], "summary": "Enrollment'a bağlı banka hesaplarını maskeli listeler",
+        "security": [{ "bearerAuth": [] }],
+        "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "integer", "minimum": 1 } }],
+        "responses": { "200": { "description": "Banka hesapları; yalnızca son dört hane gösterilir" }, "401": { "description": "Oturum geçersiz" }, "403": { "description": "enrollments.view izni gerekli" } }
+      },
+      "post": {
+        "tags": ["Enrollment relationships"], "summary": "Kullanıcının mevcut banka hesabını enrollment'a bağlar",
+        "security": [{ "bearerAuth": [] }],
+        "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "integer", "minimum": 1 } }],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "type": "object", "required": ["bankAccountId"], "properties": { "bankAccountId": { "type": "integer", "minimum": 1 } }, "additionalProperties": false } } } },
+        "responses": { "201": { "description": "Banka hesabı bağlandı" }, "401": { "description": "Oturum geçersiz" }, "403": { "description": "enrollments.manage izni gerekli" }, "404": { "description": "Kayıtlar aynı kullanıcıya ait değil" } }
+      }
+    },
+    "/pos/enrollments/{id}/bank-accounts/{bankAccountId}": {
+      "delete": {
+        "tags": ["Enrollment relationships"], "summary": "Banka hesabı-enrollment bağlantısını kaldırır",
+        "security": [{ "bearerAuth": [] }],
+        "parameters": [
+          { "name": "id", "in": "path", "required": true, "schema": { "type": "integer", "minimum": 1 } },
+          { "name": "bankAccountId", "in": "path", "required": true, "schema": { "type": "integer", "minimum": 1 } }
+        ],
+        "responses": { "200": { "description": "Bağlantı kaldırıldı" }, "401": { "description": "Oturum geçersiz" }, "403": { "description": "enrollments.manage izni gerekli" }, "404": { "description": "Bağlantı bulunamadı" } }
+      }
+    },
+    "/pos/enrollments/{id}/credit-applications": {
+      "get": {
+        "tags": ["Enrollment relationships"], "summary": "Enrollment'a bağlı kart başvurularını listeler",
+        "security": [{ "bearerAuth": [] }],
+        "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "integer", "minimum": 1 } }],
+        "responses": { "200": { "description": "Başvuru durumu ve referansları" }, "401": { "description": "Oturum geçersiz" }, "403": { "description": "enrollments.view izni gerekli" } }
+      },
+      "post": {
+        "tags": ["Enrollment relationships"], "summary": "Kredi kartı başvuru takibi kaydı oluşturur",
+        "description": "Başvuru takibi için issuer, ürün, referans ve durum kaydedilir. PAN, CVV, SSN veya banka giriş bilgisi kabul edilmez.",
+        "security": [{ "bearerAuth": [] }],
+        "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "integer", "minimum": 1 } }],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "type": "object", "required": ["issuerName"], "properties": { "issuerName": { "type": "string", "maxLength": 120 }, "productName": { "type": "string", "maxLength": 120 }, "applicationReference": { "type": "string", "maxLength": 120 }, "status": { "type": "string", "enum": ["draft", "submitted", "under_review", "approved", "declined", "withdrawn"] }, "submittedAt": { "type": "string", "format": "date-time" }, "notes": { "type": "string", "maxLength": 1000 } }, "additionalProperties": false } } } },
+        "responses": { "201": { "description": "Başvuru kaydı oluşturuldu" }, "401": { "description": "Oturum geçersiz" }, "403": { "description": "enrollments.manage izni gerekli" }, "404": { "description": "Enrollment bulunamadı" } }
+      }
+    },
+    "/pos/credit-applications/{applicationId}": {
+      "patch": {
+        "tags": ["Enrollment relationships"], "summary": "Başvuru durumunu veya takip alanlarını günceller",
+        "security": [{ "bearerAuth": [] }],
+        "parameters": [{ "name": "applicationId", "in": "path", "required": true, "schema": { "type": "integer", "minimum": 1 } }],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "type": "object", "properties": { "issuerName": { "type": "string" }, "productName": { "type": "string" }, "applicationReference": { "type": "string" }, "status": { "type": "string", "enum": ["draft", "submitted", "under_review", "approved", "declined", "withdrawn"] }, "submittedAt": { "type": "string", "format": "date-time" }, "decidedAt": { "type": "string", "format": "date-time" }, "notes": { "type": "string" } }, "additionalProperties": false } } } },
+        "responses": { "200": { "description": "Başvuru güncellendi" }, "401": { "description": "Oturum geçersiz" }, "403": { "description": "enrollments.manage izni gerekli" }, "404": { "description": "Başvuru bulunamadı" } }
+      }
+    },
+    "/payments/kurv/payment-requests": {
+      "post": {
+        "tags": ["Kurv hosted payments"], "summary": "Kurv hosted ödeme bağlantısı oluşturur",
+        "description": "Kurv API key ile çalışır. Kart verisi uygulamaya gönderilmez; müşteri Kurv'un hosted checkout sayfasında ödeme yapar. Gerçek ödeme isteği oluşturur ve SMS/e-posta gönderebilir.",
+        "security": [{ "bearerAuth": [] }],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "type": "object", "required": ["amount", "customerFirstName"], "properties": { "providerKey": { "type": "string", "description": "Yönetilen Kurv alt hesap anahtarı; boşsa kurv kullanılır." }, "requestMethods": { "type": "array", "items": { "type": "string", "enum": ["WEB", "EMAIL", "SMS"] }, "default": ["WEB"] }, "amount": { "type": "number", "exclusiveMinimum": true, "minimum": 0 }, "currency": { "type": "string", "pattern": "^[A-Z]{3}$", "default": "USD" }, "referenceNumber": { "type": "string", "maxLength": 120 }, "customerFirstName": { "type": "string", "maxLength": 100 }, "customerLastName": { "type": "string", "maxLength": 100 }, "email": { "type": "string", "format": "email", "description": "WEB requires email or mobileNumber; EMAIL requires email." }, "mobileNumber": { "type": "string", "pattern": "^\\+[1-9]\\d{7,14}$", "description": "WEB requires email or mobileNumber; SMS requires mobileNumber." } }, "additionalProperties": false } } } },
+        "responses": { "201": { "description": "Hosted Kurv ödeme URL'si ve işlem referansı" }, "400": { "description": "Geçersiz ödeme isteği" }, "401": { "description": "Oturum geçersiz" }, "403": { "description": "payments.sale izni gerekli" }, "503": { "description": "Kurv yapılandırılmamış veya devre dışı" } }
+      }
+    },
+    "/payments/kurv/payment-requests/{transactionId}": {
+      "get": {
+        "tags": ["Kurv hosted payments"], "summary": "Kurv hosted ödeme isteği durumunu sorgular",
+        "security": [{ "bearerAuth": [] }],
+        "parameters": [{ "name": "transactionId", "in": "path", "required": true, "schema": { "type": "string", "pattern": "^[A-Za-z0-9_-]{1,80}$" } }, { "name": "providerKey", "in": "query", "required": false, "schema": { "type": "string" } }],
+        "responses": { "200": { "description": "Durum, tutar ve ödeme tarihi; müşteri PII'si döndürülmez" }, "401": { "description": "Oturum geçersiz" }, "403": { "description": "payments.view izni gerekli" }, "404": { "description": "İşlem bulunamadı" } }
+      }
+    },
+    "/payments/paypal/checkout-session": {
+      "post": {
+        "tags": ["Hosted checkout"], "summary": "PayPal hosted checkout oturumu oluşturur",
+        "description": "Müşteri PayPal tarafından barındırılan onay sayfasına yönlendirilir. Üretimde ödeme oluşturabilir; test için sandbox credentials kullanın.",
+        "security": [{ "bearerAuth": [] }],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "type": "object", "required": ["amount", "currency"], "properties": { "providerKey": { "type": "string", "description": "PayPal veya PayPal NVP provider key" }, "amount": { "type": "number", "exclusiveMinimum": true, "minimum": 0 }, "currency": { "type": "string", "pattern": "^[A-Z]{3}$" } }, "additionalProperties": false } } } },
+        "responses": { "201": { "description": "Hosted checkout URL ve sipariş numarası" }, "401": { "description": "Oturum geçersiz" }, "403": { "description": "payments.sale izni gerekli" }, "503": { "description": "PayPal provider etkin değil" } }
+      }
+    },
+    "/payments/paypal/capture": {
+      "post": {
+        "tags": ["Hosted checkout"], "summary": "PayPal siparişini capture eder",
+        "description": "Gerçek capture başlatabilir. PayPal sandbox siparişleriyle sınayın.",
+        "security": [{ "bearerAuth": [] }],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "type": "object", "required": ["orderId"], "properties": { "orderId": { "type": "string" }, "providerKey": { "type": "string", "default": "paypal" }, "payerId": { "type": "string" } }, "additionalProperties": false } } } },
+        "responses": { "200": { "description": "Capture sonucu" }, "401": { "description": "Oturum geçersiz" }, "403": { "description": "payments.sale izni gerekli" }, "503": { "description": "PayPal provider etkin değil" } }
+      }
+    },
+    "/payments/stripe/checkout-session": {
+      "post": {
+        "tags": ["Hosted checkout"], "summary": "Stripe hosted subscription checkout oluşturur",
+        "description": "Stripe Checkout kart ayrıntılarını Stripe sayfasında alır. Test modundaki Stripe credentials gerekir.",
+        "security": [{ "bearerAuth": [] }],
+        "responses": { "201": { "description": "Checkout URL ve session ID" }, "401": { "description": "Oturum geçersiz" }, "403": { "description": "payments.sale izni gerekli" }, "503": { "description": "Stripe provider etkin değil" } }
+      }
+    },
+    "/payments/stripe/checkout-session/{sessionId}/status": {
+      "get": {
+        "tags": ["Hosted checkout"], "summary": "Stripe Checkout durumunu sorgular",
+        "security": [{ "bearerAuth": [] }],
+        "parameters": [{ "name": "sessionId", "in": "path", "required": true, "schema": { "type": "string", "pattern": "^cs_(test|live)_[A-Za-z0-9]+$" } }],
+        "responses": { "200": { "description": "Stripe checkout ve ödeme durumu" }, "401": { "description": "Oturum geçersiz" }, "404": { "description": "Session kullanıcı hesabıyla eşleşmiyor" }, "503": { "description": "Stripe provider etkin değil" } }
+      }
+    },
+    "/pos/payments": {
+      "post": {
+        "tags": ["POS payments"],
+        "summary": "Seçili provider ile sale veya preauthorization başlatır",
+        "description": "Swagger'da processorları ayrı ayrı denemek için GET /pos/providers ile etkin POS provider key'lerini alın ve providerKey ile tek provider seçin. Authorize.Net AcceptUI bu isteğe tek kullanımlık opaqueData gönderir; tokenı saklamayın. Global Payments Genius hosted formu da tek kullanımlık PMT tokenı bu istekte kullanır. Diğer POS sağlayıcılarında kayıtlı token enrollment veya terminal kullanın. Bu uç gerçek sale/preauthorization başlatabilir; test modunu ve sağlayıcı sandbox tokenlarını kullanın.",
+        "security": [{ "bearerAuth": [] }],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/PosPaymentRequest" }, "examples": { "geniusSale": { "summary": "Genius sale with a single-use hosted token", "value": { "operation": "sale", "providerKey": "globalpayments-genius", "paymentMethodId": "PMT_REPLACE_WITH_PROVIDER_TOKEN", "amount": 10.5, "currency": "USD", "orderId": "order-123" } }, "geniusPreauth": { "summary": "Genius preauthorization with a single-use hosted token", "value": { "operation": "preauth", "providerKey": "globalpayments-genius", "paymentMethodId": "PMT_REPLACE_WITH_PROVIDER_TOKEN", "amount": 10, "currency": "USD", "orderId": "order-124" } }, "authorizeSale": { "summary": "Authorize.Net sale with AcceptUI opaqueData", "value": { "operation": "sale", "providerKey": "mykanos", "opaqueData": { "dataDescriptor": "COMMON.ACCEPT.INAPP.PAYMENT", "dataValue": "OPAQUE_DATA_VALUE_FROM_ACCEPTUI" }, "amount": 10, "currency": "USD" } }, "authorizePreauth": { "summary": "Authorize.Net preauthorization with AcceptUI opaqueData", "value": { "operation": "preauth", "providerKey": "mykanos", "opaqueData": { "dataDescriptor": "COMMON.ACCEPT.INAPP.PAYMENT", "dataValue": "OPAQUE_DATA_VALUE_FROM_ACCEPTUI" }, "amount": 10, "currency": "USD" } } } } } },
+        "responses": {
+          "200": { "description": "Ödeme sonucu", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/PosPaymentResponse" } } } },
+          "202": { "description": "Provider ek işlem veya sonuç bekliyor", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/PosPaymentResponse" } } } },
+          "400": { "description": "Provider, token veya istek alanları geçersiz" },
+          "401": { "description": "Oturum geçersiz" },
+          "403": { "description": "payments.sale veya payments.preauth izni gerekli" },
+          "409": { "description": "Varsayılan provider yapılandırılmamış" },
+          "422": { "description": "Provider işlemi reddetti" },
+          "503": { "description": "Veritabanı veya provider erişilemiyor" }
+        }
+      }
+    },
+    "/pos/transactions": {
+      "get": {
+        "tags": ["POS payments"],
+        "summary": "Kullanıcının POS işlem kayıtlarını listeler",
+        "security": [{ "bearerAuth": [] }],
+        "parameters": [{ "name": "limit", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 1, "maximum": 500, "default": 100 } }],
+        "responses": { "200": { "description": "İşlem listesi", "content": { "application/json": { "schema": { "type": "object", "properties": { "transactions": { "type": "array", "items": { "$ref": "#/components/schemas/MerchantTransaction" } } } } } } }, "401": { "description": "Oturum geçersiz" }, "403": { "description": "payments.view izni gerekli" } }
+      }
+    },
+    "/pos/transactions/{id}/refresh": {
+      "post": {
+        "tags": ["POS payments"],
+        "summary": "Provider'dan işlem durumunu yeniden sorgular",
+        "security": [{ "bearerAuth": [] }],
+        "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "integer", "minimum": 1 } }],
+        "responses": { "200": { "description": "Güncel provider işlem durumu", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/PosPaymentResponse" } } } }, "400": { "description": "İşlem veya provider sorgusu geçersiz" }, "401": { "description": "Oturum geçersiz" }, "403": { "description": "payments.view izni gerekli" }, "404": { "description": "İşlem bulunamadı" } }
+      }
+    },
+    "/pos/transactions/{id}/action": {
+      "post": {
+        "tags": ["POS payments"],
+        "summary": "Önceden kaydedilmiş provider işlemini capture, refund veya void eder",
+        "description": "İşlem kimliği veritabanındaki kullanıcıya ait POS kaydından alınır. Tekrarlı capture engellenir. Provider kuralları ve rol izinleri uygulanır.",
+        "security": [{ "bearerAuth": [] }],
+        "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "integer", "minimum": 1 } }],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/TransactionActionRequest" }, "examples": { "capture": { "value": { "operation": "capture", "amount": 10 } }, "refund": { "value": { "operation": "refund", "amount": 10 } }, "void": { "value": { "operation": "void", "reason": "cancelled" } } } } } },
+        "responses": { "200": { "description": "İşlem aksiyonu tamamlandı", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/PosPaymentResponse" } } } }, "202": { "description": "Provider sonucu bekleniyor" }, "400": { "description": "İşlem veya provider aksiyonu geçersiz" }, "401": { "description": "Oturum geçersiz" }, "403": { "description": "İlgili payments.capture/refund/void izni gerekli" }, "404": { "description": "Kullanıcıya ait işlem bulunamadı" }, "422": { "description": "Provider aksiyonu reddetti" } }
+      }
     }
   },
   "components": {
     "securitySchemes": { "bearerAuth": { "type": "http", "scheme": "bearer", "bearerFormat": "JWT" } },
     "schemas": {
       "Health": { "type": "object", "properties": { "ok": { "type": "boolean" }, "env": { "type": "string" }, "uptime": { "type": "number" }, "providerCount": { "type": "integer" }, "binCount": { "type": "integer" } } },
-      "BinMetadata": { "type": "object", "properties": { "brand": { "type": "string" }, "type": { "type": "string" }, "category": { "type": "string" }, "issuer": { "type": "string" }, "country": { "type": "string" }, "isoCode2": { "type": "string" }, "isoCode3": { "type": "string" } }, "additionalProperties": true }
+      "BinMetadata": { "type": "object", "properties": { "brand": { "type": "string" }, "type": { "type": "string" }, "category": { "type": "string" }, "issuer": { "type": "string" }, "country": { "type": "string" }, "isoCode2": { "type": "string" }, "isoCode3": { "type": "string" } }, "additionalProperties": true },
+      "PosProvidersResponse": {
+        "type": "object",
+        "properties": {
+          "defaultProvider": { "type": "string", "nullable": true },
+          "providers": { "type": "array", "items": { "$ref": "#/components/schemas/PosProvider" } }
+        }
+      },
+      "PosProvider": {
+        "type": "object",
+        "properties": {
+          "key": { "type": "string", "example": "globalpayments-genius" },
+          "name": { "type": "string", "example": "Global Payments Genius" },
+          "type": { "type": "string" },
+          "defaultCurrency": { "type": "string", "example": "USD" },
+          "capabilities": {
+            "type": "object",
+            "properties": {
+              "sale": { "type": "boolean" }, "preAuthorization": { "type": "boolean" },
+              "capture": { "type": "boolean" }, "refund": { "type": "boolean" },
+              "void": { "type": "boolean" }, "tokenizedPayment": { "type": "boolean" },
+              "paymentStatusQuery": { "type": "boolean" }, "rawCardVerification": { "type": "boolean", "example": false }
+            },
+            "additionalProperties": true
+          }
+        }
+      },
+      "EnrollmentCreateRequest": {
+        "type": "object",
+        "required": ["provider", "externalPaymentMethodId"],
+        "properties": {
+          "provider": { "type": "string", "example": "globalpayments-genius" },
+          "externalPaymentMethodId": { "type": "string", "minLength": 1, "maxLength": 2048, "description": "Sağlayıcının tokenı. Genius tokenları PMT_ ile başlar; kart numarası/CVV kabul edilmez.", "example": "PMT_REPLACE_WITH_PROVIDER_TOKEN" },
+          "brand": { "type": "string", "maxLength": 40 },
+          "last4": { "type": "string", "pattern": "^[0-9]{4}$" },
+          "expMonth": { "type": "integer", "minimum": 1, "maximum": 12 },
+          "expYear": { "type": "integer", "minimum": 2000, "maximum": 9999 },
+          "contactName": { "type": "string", "maxLength": 160 },
+          "mailingAddress": { "type": "string", "maxLength": 500 },
+          "contactPhone": { "type": "string", "maxLength": 40 },
+          "contactEmail": { "type": "string", "format": "email", "maxLength": 254 },
+          "status": { "type": "string", "enum": ["active", "inactive"] },
+          "notes": { "type": "string", "maxLength": 500 }
+        },
+        "additionalProperties": false
+      },
+      "EnrollmentUpdateRequest": {
+        "type": "object",
+        "properties": {
+          "brand": { "type": "string", "maxLength": 40 }, "last4": { "type": "string", "pattern": "^[0-9]{4}$" },
+          "exp_month": { "type": "integer", "minimum": 1, "maximum": 12 }, "exp_year": { "type": "integer", "minimum": 2000, "maximum": 9999 },
+          "status": { "type": "string", "enum": ["active", "inactive"] }, "notes": { "type": "string", "maxLength": 500 },
+          "enrollment_url": { "type": "string", "format": "uri" }, "login_reference": { "type": "string", "maxLength": 255 },
+          "contactName": { "type": "string", "maxLength": 160 }, "mailingAddress": { "type": "string", "maxLength": 500 },
+          "contactPhone": { "type": "string", "maxLength": 40 }, "contactEmail": { "type": "string", "format": "email", "maxLength": 254 }
+        },
+        "additionalProperties": false
+      },
+      "Enrollment": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "integer" }, "provider": { "type": "string" }, "brand": { "type": "string", "nullable": true },
+          "last4": { "type": "string", "nullable": true }, "status": { "type": "string" },
+          "contact_name": { "type": "string", "nullable": true }, "mailing_address": { "type": "string", "nullable": true },
+          "contact_phone": { "type": "string", "nullable": true }, "contact_email": { "type": "string", "format": "email", "nullable": true },
+          "payment_method_hint": { "type": "string", "example": "••••••••" }, "created_at": { "type": "string", "format": "date-time" }
+        },
+        "additionalProperties": true
+      },
+      "PosPaymentRequest": {
+        "type": "object",
+        "required": ["operation", "amount"],
+        "properties": {
+          "operation": { "type": "string", "enum": ["sale", "preauth"] },
+          "providerKey": { "type": "string", "description": "Swagger'daki /charge/providers listesinden tek bir provider key seçin; yönetici için provider seçimi yapar. Diğer kullanıcılar yönetici tarafından atanmış varsayılan provider kullanır.", "example": "globalpayments-genius" },
+          "paymentMethodId": { "type": "string", "description": "Global Payments için PMT_... tokenı; enrollmentId ile birlikte gönderilmez.", "example": "PMT_REPLACE_WITH_PROVIDER_TOKEN" },
+          "opaqueData": { "type": "object", "description": "Authorize.Net AcceptUI tarafından bu işlem için üretilen tek kullanımlık nonce; saklamayın veya tekrar kullanmayın.", "required": ["dataDescriptor", "dataValue"], "properties": { "dataDescriptor": { "type": "string", "enum": ["COMMON.ACCEPT.INAPP.PAYMENT"] }, "dataValue": { "type": "string", "minLength": 8, "maxLength": 2048, "example": "OPAQUE_DATA_VALUE_FROM_ACCEPTUI" } }, "additionalProperties": false },
+          "enrollmentId": { "type": "integer", "minimum": 1, "description": "Kullanıcının kendi kayıtlı provider token enrollment kaydı." },
+          "amount": { "type": "number", "exclusiveMinimum": true, "minimum": 0, "example": 10.5 },
+          "currency": { "type": "string", "pattern": "^[A-Z]{3}$", "default": "USD" },
+          "orderId": { "type": "string", "maxLength": 120 }, "invoiceNumber": { "type": "string", "maxLength": 120 },
+          "idempotencyKey": { "type": "string", "maxLength": 120 }, "description": { "type": "string", "maxLength": 250 }
+        },
+        "additionalProperties": false
+      },
+      "TransactionActionRequest": {
+        "type": "object",
+        "required": ["operation"],
+        "properties": {
+          "operation": { "type": "string", "enum": ["capture", "refund", "void"] },
+          "amount": { "type": "number", "exclusiveMinimum": true, "minimum": 0 },
+          "captureMode": { "type": "string", "enum": ["FULL_AUTH", "CUSTOM"] },
+          "reason": { "type": "string", "maxLength": 255 },
+          "idempotencyKey": { "type": "string", "maxLength": 120 }
+        },
+        "additionalProperties": false
+      },
+      "PosPaymentResponse": {
+        "type": "object",
+        "properties": {
+          "success": { "type": "boolean" }, "status": { "type": "string" }, "providerStatus": { "type": "string", "nullable": true },
+          "reason": { "type": "string", "nullable": true }, "providerCode": { "type": "string", "nullable": true },
+          "message": { "type": "string", "nullable": true }, "transactionId": { "type": "string", "nullable": true },
+          "internalTransactionId": { "type": "integer", "nullable": true }, "amount": { "type": "number", "nullable": true },
+          "currency": { "type": "string", "nullable": true }, "actionRequired": { "type": "boolean" },
+          "redirectUrl": { "type": "string", "format": "uri", "nullable": true }, "requestId": { "type": "string", "nullable": true }
+        },
+        "additionalProperties": true
+      },
+      "MerchantTransaction": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "integer" }, "provider": { "type": "string" }, "operation": { "type": "string" },
+          "status": { "type": "string" }, "amount": { "type": "number" }, "currency": { "type": "string" },
+          "provider_transaction_id": { "type": "string", "nullable": true }, "created_at": { "type": "string", "format": "date-time" }
+        },
+        "additionalProperties": true
+      }
     }
   }
 }

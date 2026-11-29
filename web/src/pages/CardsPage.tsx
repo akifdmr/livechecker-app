@@ -1,10 +1,16 @@
 // ============================================================
-// CARDS PAGE — kart listesi + bulk recheck + charge + image gen
-// Güvenli sürüm: tüm .map() çağrıları undefined'a karşı korumalı,
-// tüm API yanıtları normalize edilir.
+// src/pages/CardsPage.tsx — v3
+//
+// Değişiklikler (v2 → v3):
+//   ✅ 2 sekme: "Aktif Kartlar" (LIVE) / "Ölü Kartlar" (DEAD)
+//   ✅ fallbackToAuth checkbox — $1.2 + void fallback opsiyonel
+//   ✅ Bulk recheck (force + fallbackToAuth)
+//   ✅ Kart recheck sonrası otomatik liste yenileme
+//   ✅ DEAD sekmesinde "Sil" aksiyonu (listeden çıkar)
+//   ✅ Tüm mevcut özellikler korundu
 // ============================================================
 import { useEffect, useRef, useState } from 'react';
-import { useNavigate, useSearchParams } from 'react-router-dom';
+import { useLocation, useNavigate, useSearchParams } from 'react-router-dom'; // ⭐ useLocation eklendi
 import type { Card, FavList } from '../api';
 import { cardsApi, favoritesApi } from '../api';
 import { posApi } from '../api/pos';
@@ -13,6 +19,7 @@ import CardImageArchiveModal from '../components/CardImageArchiveModal';
 import CardImageModal from '../components/CardImageModal';
 import CardItem from '../components/CardItem';
 import ChargeModal from '../components/ChargeModal';
+import MailOrderFormModal from '../components/MailOrderFormModal';
 import StatCard from '../components/StatCard';
 
 // ============================================================
@@ -20,6 +27,8 @@ import StatCard from '../components/StatCard';
 // ============================================================
 const PAGE_SIZE = 50;
 const BULK_CONCURRENCY = 3;
+
+type TabKey = 'active' | 'dead';
 
 // ============================================================
 // NORMALIZER YARDIMCILARI
@@ -53,17 +62,18 @@ const EMPTY_FILTER_OPTIONS = {
 };
 
 // ============================================================
-// COMPONENT + STATE
+// COMPONENT
 // ============================================================
 export default function CardsPage() {
   const navigate = useNavigate();
+  const location = useLocation();
   const [searchParams, setSearchParams] = useSearchParams();
   const detailCardId = searchParams.get('cardId');
-
+  const isDeadRoute = location.pathname === '/cards/dead';
+  const activeTab: TabKey = isDeadRoute ? 'dead' : 'active';
   const [cards, setCards] = useState<Card[]>([]);
   const [total, setTotal] = useState(0);
   const [loading, setLoading] = useState(false);
-
   const [filters, setFilters] = useState({
     bin: '',
     cardNumber: '',
@@ -74,6 +84,9 @@ export default function CardsPage() {
   });
   const [cardNumberSearch, setCardNumberSearch] = useState('');
   const [cardNumberError, setCardNumberError] = useState('');
+
+  // ⭐ fallbackToAuth
+  const [fallbackToAuth, setFallbackToAuth] = useState(false);
 
   const [favorites, setFavorites] = useState<FavList[]>([]);
   const [filterOptions, setFilterOptions] = useState(EMPTY_FILTER_OPTIONS);
@@ -89,6 +102,7 @@ export default function CardsPage() {
   const [currentCard, setCurrentCard] = useState<Card | null>(null);
   const [detailLoadError, setDetailLoadError] = useState('');
   const [chargeCard, setChargeCard] = useState<Card | null>(null);
+  const [mailOrderCard, setMailOrderCard] = useState<Card | null>(null);
 
   const [imageCard, setImageCard] = useState<Card | null>(null);
   const [showImageArchive, setShowImageArchive] = useState(false);
@@ -111,8 +125,9 @@ export default function CardsPage() {
   } | null>(null);
 
   // ============================================================
-  // TÜRETİLMİŞ STATE
+  // TÜRETİLMİŞ
   // ============================================================
+  const effectiveStatus = activeTab === 'dead' ? 'DEAD' : '';
   const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
   const allOnPageSelected = cards.length > 0 && selectedIds.size === cards.length;
   const someOnPageSelected = selectedIds.size > 0 && !allOnPageSelected;
@@ -133,22 +148,16 @@ export default function CardsPage() {
       setDetailLoadError('Kart detay bağlantısı geçersiz.');
       return;
     }
-
     let cancelled = false;
     setDetailLoadError('');
     cardsApi.get(Number(detailCardId))
-      .then((card) => {
-        if (!cancelled) setCurrentCard(card);
-      })
-      .catch(() => {
-        if (!cancelled) setDetailLoadError('Bu kartın detayına erişilemiyor.');
-      });
-
+      .then((card) => { if (!cancelled) setCurrentCard(card); })
+      .catch(() => { if (!cancelled) setDetailLoadError('Bu kartın detayına erişilemiyor.'); });
     return () => { cancelled = true; };
   }, [detailCardId]);
 
   // ============================================================
-  // OPTIMISTIC UPDATE HELPERS
+  // OPTIMISTIC UPDATE
   // ============================================================
   function updateCardInList(cardId: number, patch: Partial<Card>) {
     setCards((prev) =>
@@ -163,6 +172,19 @@ export default function CardsPage() {
     const isLive = data?.status === 'LIVE';
     const isDead = data?.status === 'DEAD';
     const now = new Date().toISOString();
+    const newStatus = data?.status || card.status;
+
+ // ⭐ Aktif sekmede DEAD olduysa listeden çıkar
+ // Bu sekmenin karşıtı bir statüye geçtiyse listeden çıkar
+  const shouldRemove =
+    (activeTab === 'active' && newStatus !== 'LIVE') ||
+    (activeTab === 'dead' && newStatus !== 'DEAD');
+
+  if (shouldRemove) {
+    setCards((prev) => prev.filter((c) => c.id !== card.id));
+    setTotal((t) => Math.max(0, t - 1));
+    return;
+  }
 
     updateCardInList(card.id, {
       status: data?.status || card.status,
@@ -211,34 +233,25 @@ export default function CardsPage() {
     return () => window.removeEventListener('cards-updated', onCardsUpdated);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+useEffect(() => {
+  loadCards();
+}, [
+  filters.bin,
+  filters.cardNumber,
+  filters.banka,
+  filters.country,
+  filters.status,
+  filters.cardType,
+  page,
+  selectedFavList,
+  isDeadRoute,   // ⭐
+]);
 
-  useEffect(() => {
-    loadCards();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [
-    filters.bin,
-    filters.cardNumber,
-    filters.banka,
-    filters.country,
-    filters.status,
-    filters.cardType,
-    page,
-    selectedFavList,
-  ]);
-
-  useEffect(() => {
-    setSelectedIds(new Set());
-  }, [
-    page,
-    filters.bin,
-    filters.cardNumber,
-    filters.banka,
-    filters.country,
-    filters.status,
-    filters.cardType,
-    selectedFavList,
-  ]);
-
+useEffect(() => {
+  setSelectedIds(new Set());
+  setPage(0);          // ⭐ route değişince sayfa sıfırla
+  setPageInput('1');
+}, [isDeadRoute]);   // ⭐
   // ============================================================
   // DATA LOADING
   // ============================================================
@@ -297,15 +310,21 @@ export default function CardsPage() {
     const params: Record<string, string> = {
       limit: String(PAGE_SIZE),
       offset: String(page * PAGE_SIZE),
+      status: isDeadRoute ? 'DEAD' : 'LIVE',   // ⭐ Zorla
     };
-
     if (filters.bin) params.bin = filters.bin;
     if (filters.cardNumber) params.cardNumber = filters.cardNumber;
     if (filters.banka) params.banka = filters.banka;
     if (filters.country) params.country = filters.country;
-    if (filters.status) params.status = filters.status;
     if (filters.cardType) params.cardType = filters.cardType;
     if (selectedFavList) params.favoriteId = String(selectedFavList);
+
+    // ⭐ Sekme → status filtresi
+    if (effectiveStatus) {
+      params.status = effectiveStatus;
+    } else if (filters.status) {
+      params.status = filters.status;
+    }
 
     const requestKey = JSON.stringify(params);
     const inFlight = cardsRequestsRef.current.get(requestKey);
@@ -338,9 +357,20 @@ export default function CardsPage() {
     cardsRequestsRef.current.set(requestKey, request);
     return request;
   }
+  // ============================================================
+  // TAB HANDLER — artık route ile
+  // ============================================================
+  function switchTab(tab: TabKey) {
+    if (tab === activeTab) return;
+    if (tab === 'dead') {
+      navigate('/cards/dead');
+    } else {
+      navigate('/cards');
+    }
+  }
 
   // ============================================================
-  // SELECTION HANDLERS
+  // SELECTION
   // ============================================================
   function toggleSelect(cardId: number) {
     setSelectedIds((prev) => {
@@ -365,8 +395,7 @@ export default function CardsPage() {
   // ============================================================
   function onBinInput(value: string) {
     setFilters((f) => ({ ...f, bin: value.replace(/\D/g, '').slice(0, 6) }));
-    setPage(0);
-    setPageInput('1');
+    setPage(0); setPageInput('1');
   }
   function onCardNumberSearchInput(value: string) {
     const panOnly = value.includes('|') ? value.slice(0, value.indexOf('|')) : value;
@@ -381,45 +410,35 @@ export default function CardsPage() {
     }
     setCardNumberError('');
     setFilters((f) => ({ ...f, cardNumber: digits }));
-    setPage(0);
-    setPageInput('1');
+    setPage(0); setPageInput('1');
   }
   function onBankaInput(value: string) {
     setFilters((f) => ({ ...f, banka: value }));
-    setPage(0);
-    setPageInput('1');
+    setPage(0); setPageInput('1');
   }
   function onCountryChange(value: string) {
     setFilters((f) => ({ ...f, country: value }));
-    setPage(0);
-    setPageInput('1');
+    setPage(0); setPageInput('1');
   }
   function onStatusChange(value: string) {
     setFilters((f) => ({ ...f, status: value }));
-    setPage(0);
-    setPageInput('1');
+    setPage(0); setPageInput('1');
   }
   function onCardTypeChange(value: string) {
     setFilters((f) => ({ ...f, cardType: value }));
-    setPage(0);
-    setPageInput('1');
+    setPage(0); setPageInput('1');
   }
   function onFavListChange(value: string) {
     setSelectedFavList(value ? Number(value) : '');
-    setPage(0);
-    setPageInput('1');
+    setPage(0); setPageInput('1');
   }
-
   function clearAll() {
-    setFilters({
-      bin: '', cardNumber: '', banka: '', country: '', status: '', cardType: '',
-    });
+    setFilters({ bin: '', cardNumber: '', banka: '', country: '', status: '', cardType: '' });
     setCardNumberSearch('');
     setCardNumberError('');
     setSelectedFavList('');
     setSelectedIds(new Set());
-    setPage(0);
-    setPageInput('1');
+    setPage(0); setPageInput('1');
   }
 
   // ============================================================
@@ -430,7 +449,6 @@ export default function CardsPage() {
     setPage(p);
     setPageInput(String(p + 1));
   }
-
   function onPageInputSubmit() {
     const n = parseInt(pageInput, 10);
     if (isNaN(n) || n < 1 || n > totalPages) {
@@ -439,24 +457,30 @@ export default function CardsPage() {
     }
     goToPage(n - 1);
   }
-
   function refresh() {
     loadCards();
   }
 
   // ============================================================
-  // RECHECK (TEKLİ)
+  // RECHECK (TEKLİ) — force: true
   // ============================================================
   async function handleRecheck(card: Card) {
     if (recheckLoadingId !== null) return;
-    if (!confirm(`${card.pan} tekrar check edilsin mi?`)) return;
+    const confirmMsg =
+      `${card.pan} tekrar check edilsin mi?\n\n` +
+      `Cooldown atlanır.\n` +
+      (fallbackToAuth ? `Fallback: AKTİF ($1.2 + void)\n` : `Fallback: KAPALI (sadece $0)\n`);
+    if (!confirm(confirmMsg)) return;
 
     setRecheckLoadingId(card.id);
     try {
-      const data: any = await cardsApi.recheck(card.id);
+      const data: any = await cardsApi.recheck(card.id, {
+        force: true,
+        fallbackToAuth,   // ⭐ GEÇİR
+      });
 
       if (data?.reason === 'recheck_cooldown') {
-        alert(`⏱ Cooldown: ${data?.reasonLong || 'Bu kart için son 1 saat içinde check yapılmış.'}`);
+        alert('⚠️ Backend hâlâ cooldown uyguluyor.');
         return;
       }
 
@@ -473,6 +497,9 @@ export default function CardsPage() {
       msg += `Provider: ${data?.provider || '-'}`;
       if (data?.merchantId) msg += ` (merchant: ${data.merchantId})`;
       if (data?.providerCode) msg += ` (kod: ${data.providerCode})`;
+      if (data?.fallbackAttempted) {
+        msg += `\nFallback: ${data.fallbackUsed ? '✅ kullanıldı' : 'denendi, başarısız'}`;
+      }
       if (data?.bin) {
         const binInfo = [
           data.bin.bin, data.bin.brand, data.bin.type,
@@ -507,9 +534,12 @@ export default function CardsPage() {
         `${scope.length} kart yeniden check edilsin mi?\n\n` +
           `Kapsam: ${label}\n` +
           `Sayfa: ${page + 1} / ${totalPages}\n` +
-          `Provider: Clover3 (USD, $0 auth)\n` +
-          `Cooldown: 24 saat\n` +
+          `Fallback: ${fallbackToAuth ? 'AKTİF ($1.2 + void)' : 'KAPALI (sadece $0)'}\n` +
+          `Cooldown: ATLANIR\n` +
           `Eşzamanlılık: ${BULK_CONCURRENCY}\n\n` +
+          (fallbackToAuth
+            ? `⚠️ Fallback aktifse her kart için 2 gerçek istek gider.\n\n`
+            : '') +
           `Bu işlem birkaç dakika sürebilir.`
       )
     )
@@ -536,10 +566,14 @@ export default function CardsPage() {
         if (!card) break;
 
         try {
-          const data: any = await cardsApi.recheck(card.id, { bulkMode: true });
+          const data: any = await cardsApi.recheck(card.id, {
+            bulkMode: true,
+            force: true,
+            fallbackToAuth,   // ⭐ GEÇİR
+          });
 
           if (data?.reason === 'recheck_cooldown') {
-            local.cooldown++;
+            local.errors++;
           } else if (data?.status === 'LIVE') {
             local.live++;
             applyRecheckToLocalCard(card, data);
@@ -583,14 +617,14 @@ export default function CardsPage() {
       scope: label,
     });
 
-    alert(
+    let summary =
       `✅ Toplu Check Tamamlandı (${label})\n\n` +
-        `Toplam: ${scope.length}\n` +
-        `✔ LIVE: ${local.live}\n` +
-        `✖ DEAD: ${local.dead}\n` +
-        `⚠ Hata: ${local.errors}\n` +
-        `⏱ Cooldown: ${local.cooldown}`
-    );
+      `Toplam: ${scope.length}\n` +
+      `✔ LIVE: ${local.live}\n` +
+      `✖ DEAD: ${local.dead}\n` +
+      `⚠ Hata: ${local.errors}`;
+    if (local.cooldown > 0) summary += `\n⏱ Cooldown: ${local.cooldown}`;
+    alert(summary);
 
     await loadCards();
     loadFavorites();
@@ -600,21 +634,31 @@ export default function CardsPage() {
     const scope = (cards || []).filter((c) => selectedIds.has(c.id));
     await runBulkRecheck(scope, `Seçili (${scope.length})`);
   }
-
   async function handleRecheckAll() {
     await runBulkRecheck([...(cards || [])], `Bu sayfa (${cards.length})`);
   }
 
   // ============================================================
-  // BALANCE CHECK (TEKLİ)
+  // DELETE (DEAD sekmesinde)
+  // ============================================================
+  async function handleDelete(card: Card) {
+    if (!confirm(`${card.pan} silinsin mi?\n\nBu işlem geri alınamaz.`)) return;
+    try {
+      await cardsApi.delete(card.id);
+      setCards((prev) => prev.filter((c) => c.id !== card.id));
+      setTotal((t) => Math.max(0, t - 1));
+    } catch (e: any) {
+      alert('Hata: ' + (e?.message || 'bilinmeyen'));
+    }
+  }
+
+  // ============================================================
+  // BALANCE CHECK
   // ============================================================
   async function handleBalanceCheck(card: Card) {
     if (balanceLoadingId !== null) return;
 
-    const isLive = confirm(
-      'OK = Live Check ($0)\nCancel = Auth + Kısmi Refund'
-    );
-
+    const isLive = confirm('OK = Live Check ($0)\nCancel = Auth + Kısmi Refund');
     let amount = 0;
     let refund = 0;
 
@@ -685,9 +729,46 @@ export default function CardsPage() {
 
   return (
     <div>
+      {/* TABS */}
+      <div className="flex gap-1 mb-3 border-b border-border">
+        <button
+          type="button"
+          onClick={() => switchTab('active')}
+          className={`px-4 py-2 text-sm font-bold border-b-2 transition ${
+            activeTab === 'active'
+              ? 'border-accent text-accent'
+              : 'border-transparent text-gray-400 hover:text-white'
+          }`}
+        >
+          📋 Aktif Kartlar
+        </button>
+        <button
+          type="button"
+          onClick={() => switchTab('dead')}
+          className={`px-4 py-2 text-sm font-bold border-b-2 transition ${
+            activeTab === 'dead'
+              ? 'border-dead text-dead'
+              : 'border-transparent text-gray-400 hover:text-white'
+          }`}
+        >
+          ☠️ Ölü Kartlar
+        </button>
+      </div>
+
+      {/* DEAD SEKME UYARISI */}
+      {activeTab === 'dead' && (
+        <div className="p-3 mb-3 text-xs border rounded border-dead/40 bg-dead/10 text-dead">
+          ⚠️ Bu kartlar banka tarafından reddedildi. Tekrar denemek için
+          aşağıdaki <strong>"🔄 Tümünü Check"</strong> butonunu kullanabilirsin.
+        </div>
+      )}
+
       {/* STATS */}
       <div className="grid grid-cols-1 gap-3 mb-4 sm:grid-cols-3">
-        <StatCard label="Toplam" value={total} />
+        <StatCard
+          label={activeTab === 'dead' ? 'Toplam DEAD' : 'Toplam'}
+          value={total}
+        />
         <StatCard label="Bu Sayfa" value={safeCards.length} />
         <StatCard
           label="Sayfa"
@@ -695,7 +776,7 @@ export default function CardsPage() {
         />
       </div>
 
-      {/* BULK RECHECK PROGRESS */}
+      {/* BULK PROGRESS */}
       {bulkRecheck && (bulkRecheck.running || bulkRecheck.done > 0) && (
         <div className="p-3 mb-4 border rounded-md bg-bg-card border-border">
           <div className="flex items-center justify-between mb-2 text-xs">
@@ -720,10 +801,28 @@ export default function CardsPage() {
             <span className="text-live">✔ LIVE: {bulkRecheck.live}</span>
             <span className="text-dead">✖ DEAD: {bulkRecheck.dead}</span>
             <span className="text-warn">⚠ Hata: {bulkRecheck.errors}</span>
-            <span className="text-gray-500">⏱ Cooldown: {bulkRecheck.cooldown}</span>
+            {bulkRecheck.cooldown > 0 && (
+              <span className="text-gray-500">⏱ Cooldown: {bulkRecheck.cooldown}</span>
+            )}
           </div>
         </div>
       )}
+
+      {/* FALLBACK CHECKBOX */}
+      <label className="flex items-center gap-2 px-3 py-2 mb-3 text-xs border rounded-md cursor-pointer border-warn/40 bg-warn/10">
+        <input
+          type="checkbox"
+          checked={fallbackToAuth}
+          onChange={(e) => setFallbackToAuth(e.target.checked)}
+          className="w-4 h-4 accent-warn"
+        />
+        <span className="font-bold text-warn">
+          $1.2 + void fallback
+        </span>
+        <span className="text-gray-500">
+          (işaretliyse $0 declined → $1.2 auth + void dene — 2 gerçek istek)
+        </span>
+      </label>
 
       {/* FILTERS */}
       <div className="flex flex-wrap gap-2 mb-3">
@@ -736,9 +835,7 @@ export default function CardsPage() {
             maxLength={128}
             value={cardNumberSearch}
             onChange={(e) => onCardNumberSearchInput(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter') applyCardNumberSearch();
-            }}
+            onKeyDown={(e) => { if (e.key === 'Enter') applyCardNumberSearch(); }}
             className="flex-1 min-w-0 px-3 py-2 text-xs border rounded-md outline-none bg-bg-card border-border focus:border-accent"
             aria-label="Kart numarasıyla ara"
           />
@@ -797,18 +894,21 @@ export default function CardsPage() {
           ))}
         </select>
 
-        <select
-          value={filters.status}
-          onChange={(e) => onStatusChange(e.target.value)}
-          className="px-3 py-2 text-xs border rounded-md outline-none bg-bg-card border-border focus:border-accent"
-        >
-          <option value="">Tüm durumlar</option>
-          {(safeFilterOptions.statuses || []).map((status) => (
-            <option key={status} value={status}>
-              {status === 'LIVE' ? '✔ LIVE' : status === 'DEAD' ? '✖ DEAD' : status}
-            </option>
-          ))}
-        </select>
+        {/* STATUS dropdown sadece aktif sekmede gösterilsin */}
+        {activeTab === 'active' && (
+          <select
+            value={filters.status}
+            onChange={(e) => onStatusChange(e.target.value)}
+            className="px-3 py-2 text-xs border rounded-md outline-none bg-bg-card border-border focus:border-accent"
+          >
+            <option value="">Tüm durumlar</option>
+            {(safeFilterOptions.statuses || []).map((status) => (
+              <option key={status} value={status}>
+                {status === 'LIVE' ? '✔ LIVE' : status === 'DEAD' ? '✖ DEAD' : status}
+              </option>
+            ))}
+          </select>
+        )}
 
         <button
           onClick={refresh}
@@ -822,11 +922,11 @@ export default function CardsPage() {
           onClick={handleRecheckAll}
           disabled={bulkRecheck?.running || safeCards.length === 0}
           className="bg-[#2196F3] hover:bg-[#1976d2] disabled:bg-gray-600 disabled:opacity-50 text-white px-3 py-2 rounded-md text-xs font-bold"
-          title="Bu sayfadaki tüm kartları yeniden check et (Clover3 $0, 24h cooldown)"
+          title="Bu sayfadaki tüm kartları yeniden check et"
         >
           {bulkRecheck?.running
             ? `🔄 ${bulkRecheck.done}/${bulkRecheck.total}`
-            : '🔄 Bu Sayfayı Check'}
+            : activeTab === 'dead' ? '🔄 Tüm DEAD Check' : '🔄 Bu Sayfayı Check'}
         </button>
 
         <button
@@ -899,7 +999,7 @@ export default function CardsPage() {
             onClick={handleRecheckSelected}
             disabled={bulkRecheck?.running || selectedCount === 0}
             className="bg-[#9C27B0] hover:bg-[#7B1FA2] disabled:bg-gray-600 disabled:opacity-50 text-white px-3 py-1.5 rounded-md text-xs font-bold"
-            title="Sadece seçili kartları check et (Clover3 $0, 24h cooldown)"
+            title="Sadece seçili kartları check et"
           >
             {bulkRecheck?.running
               ? `🔄 ${bulkRecheck.done}/${bulkRecheck.total}`
@@ -921,17 +1021,24 @@ export default function CardsPage() {
         <div className="py-8 text-sm text-center text-gray-500">Yükleniyor...</div>
       ) : safeCards.length === 0 ? (
         <div className="py-8 text-sm text-center text-gray-500">
-          {total === 0 ? 'Kart bulunamadı' : 'Bu sayfada kart yok'}
+          {total === 0
+            ? (activeTab === 'dead'
+                ? 'DEAD kart yok 🎉'
+                : 'Kart bulunamadı')
+            : 'Bu sayfada kart yok'}
         </div>
       ) : (
         <div className="flex flex-col gap-2 max-h-[70vh] overflow-y-auto pr-1">
           {safeCards.map((card) => {
             const isSelected = selectedIds.has(card.id);
+            const isDead = card.status === 'DEAD';
             return (
               <div
                 key={card.id}
                 className={`flex items-stretch gap-2 rounded-md transition ${
-                  isSelected ? 'ring-1 ring-accent/60 bg-accent/5' : ''
+                  isSelected
+                    ? 'ring-1 ring-accent/60 bg-accent/5'
+                    : isDead ? 'ring-1 ring-dead/40 bg-dead/5' : ''
                 }`}
               >
                 <label
@@ -960,6 +1067,28 @@ export default function CardsPage() {
                     isEnrolled={enrolledCardIds.has(card.id)}
                   />
                 </div>
+
+                <button
+                  type="button"
+                  onClick={() => setMailOrderCard(card)}
+                  onMouseDown={(event) => event.stopPropagation()}
+                  className="self-center rounded border border-accent/50 px-2 py-2 text-[11px] font-bold text-accent hover:bg-accent/10"
+                  title="Bu kart için HTML ödeme formu önizlemesi aç"
+                >
+                  Formu oluştur
+                </button>
+
+                {/* DEAD sekmede Sil butonu */}
+                {isDead && activeTab === 'dead' && (
+                  <button
+                    type="button"
+                    onClick={() => handleDelete(card)}
+                    className="px-2 text-xs rounded text-dead hover:text-white hover:bg-dead/30"
+                    title="Bu DEAD kartı sil"
+                  >
+                    🗑️
+                  </button>
+                )}
               </div>
             );
           })}
@@ -994,9 +1123,7 @@ export default function CardsPage() {
                 type="text"
                 value={pageInput}
                 onChange={(e) => setPageInput(e.target.value.replace(/\D/g, ''))}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') onPageInputSubmit();
-                }}
+                onKeyDown={(e) => { if (e.key === 'Enter') onPageInputSubmit(); }}
                 onBlur={onPageInputSubmit}
                 className="w-12 px-2 py-1 text-xs text-center border rounded outline-none bg-bg-input border-border focus:border-accent"
               />
@@ -1057,9 +1184,17 @@ export default function CardsPage() {
         />
       )}
 
-      {/* IMAGE MODAL — synthetic sample only */}
+      {mailOrderCard && (
+        <MailOrderFormModal
+          card={mailOrderCard}
+          onClose={() => setMailOrderCard(null)}
+        />
+      )}
+
+      {/* IMAGE MODAL */}
       {imageCard && (
         <CardImageModal
+          cardId={imageCard.id}
           onClose={() => setImageCard(null)}
         />
       )}

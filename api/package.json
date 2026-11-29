@@ -8,13 +8,14 @@
   "type": "commonjs",
   "main": "app.js",
   "scripts": {
-    "dev": "node --watch app.js",
+"dev": "node --watch --watch-path=./routes --watch-path=./services app.js",
     "predev": "lsof -ti:3000 | xargs kill -9 2>/dev/null || true",
     "start": "node app.js",
     "restart": "lsof -ti:3000 | xargs kill -9 2>/dev/null || true; node app.js",
     "migrate": "node migrate.js",
     "setup": "node setup-db.js",
-    "test": "node --test tests/*.test.js"
+    "test": "node --test tests/*.test.js",
+    "test:qist-webhook": "node scripts/fire-qist-webhook-test.js"
   },
   "dependencies": {
     "bcrypt": "^5.1.1",
@@ -24,6 +25,7 @@
     "dotenv": "^18.0.4",
     "express": "^4.22.3",
     "express-async-errors": "^3.1.1",
+    "globalpayments-api": "^3.15.0",
     "https-proxy-agent": "^9.1.0",
     "jsonwebtoken": "^9.0.3",
     "mypos-api-gateway": "^0.1.2",

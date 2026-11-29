@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import type { FormEvent } from 'react';
+import { Link } from 'react-router-dom';
 import { authApi } from '../api';
 import { useAuthStore } from '../stores/authStore';
 
@@ -74,7 +75,15 @@ export default function ProfilePage() {
     <p className="mb-6 text-sm text-gray-400">Kendi profil bilgilerini ve giriş şifreni yönet.</p>
     <div className="mb-5 grid grid-cols-2 gap-3 rounded-md border border-border p-4 text-sm">
       <div><span className="text-gray-500">Rol</span><div>{user?.role || '-'}</div></div>
-      <div><span className="text-gray-500">Kredi</span><div>{Number(user?.credits || 0).toFixed(2)}</div></div>
+      <div>
+        <span className="text-gray-500">Kredi</span>
+        <div>{Number(user?.credits || 0).toFixed(2)}</div>
+        {user?.role !== 'admin' && (
+          <Link to="/credits" className="mt-2 inline-flex rounded bg-accent px-3 py-1.5 text-xs font-bold text-black hover:brightness-110">
+            Bakiye yükle
+          </Link>
+        )}
+      </div>
     </div>
     <form onSubmit={save} className="space-y-4">
       <label className="block space-y-1 text-xs text-gray-400">Ad Soyad<input className={inputClass} value={displayName} maxLength={120} onChange={(e) => setDisplayName(e.target.value)} /></label>

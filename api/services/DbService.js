@@ -168,7 +168,8 @@ class DbService {
     const res = await this.pool.query(
       `SELECT id, user_id, live_card_id, provider, brand, last4,
               exp_month, exp_year, enrollment_url, login_reference,
-              status, notes, created_at, updated_at, external_payment_method_id
+              status, notes, contact_name, mailing_address, contact_phone, contact_email,
+              created_at, updated_at, external_payment_method_id
        FROM card_enrollments
        WHERE user_id = $1
        ORDER BY created_at DESC NULLS LAST`,
@@ -199,8 +200,9 @@ class DbService {
         `INSERT INTO card_enrollments
           (user_id, live_card_id, provider, external_payment_method_id,
            brand, last4, exp_month, exp_year, enrollment_url,
-           login_reference, status, notes, created_at, updated_at)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,NOW(),NOW())
+           login_reference, status, notes, contact_name, mailing_address, contact_phone, contact_email,
+           created_at, updated_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,NOW(),NOW())
          RETURNING *`,
         [
           data.userId,
@@ -215,6 +217,10 @@ class DbService {
           data.loginReference || null,
           data.status || 'active',
           data.notes || null,
+          data.contactName || null,
+          data.mailingAddress || null,
+          data.contactPhone || null,
+          data.contactEmail || null,
         ]
       );
       return res.rows[0];

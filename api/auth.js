@@ -164,14 +164,34 @@ async function authMiddleware(req, res, next) {
 
     // Sıfır kredili hesaplar profilini düzenleyebilir; diğer değişiklik/işlem
     // endpointleri kredi yüklenene kadar kapalıdır. Admin işlemleri bundan etkilenmez.
-    const requestPath = String(req.originalUrl || req.path).split('?')[0];
+    const requestPath = String(req.originalUrl || req.path).split('?')[0].replace(/^\/api(?=\/|$)/, '');
     const isProfileUpdate = requestPath.endsWith('/auth/profile');
     const isSessionManagement = /\/auth\/(logout|logout-all|signalr-token|sessions(?:\/[^/]+)?)$/.test(requestPath);
-    const isCreditRequest = requestPath === '/credit-requests';
+    const isCreditRequest = /^\/credit-requests(?:\/\d+\/payment-link)?$/.test(requestPath);
     const isMessageOperation = requestPath === '/messages' || requestPath === '/messages/internal';
     const mutation = req.method !== 'GET' && req.method !== 'HEAD' && req.method !== 'OPTIONS';
+    if (req.user.role !== 'admin') {
+      let actionKey = null;
+      if ((req.method === 'GET' && /^\/bin\/\d{6}$/.test(requestPath)) || (req.method === 'POST' && requestPath === '/bin-check')) actionKey = 'bin.view';
+      else if (req.method === 'POST' && ['/check', '/check-stream', '/subscriptions/preflight'].includes(requestPath)) actionKey = 'subscriptions.precheck';
+      else if (req.method === 'POST' && requestPath === '/preauth') actionKey = 'payments.preauth';
+      else if (req.method === 'POST' && requestPath === '/capture') actionKey = 'payments.capture';
+      else if (req.method === 'POST' && requestPath === '/refund') actionKey = 'payments.refund';
+      else if (req.method === 'POST' && requestPath === '/pos/pay') actionKey = req.body?.operation === 'preauth' ? 'payments.preauth' : 'payments.sale';
+      else if (req.method === 'POST' && /^\/pos\/transactions\/\d+\/action$/.test(requestPath)) {
+        const requestedOperation = String(req.body?.operation || '');
+        if (['capture', 'refund', 'void'].includes(requestedOperation)) actionKey = `payments.${requestedOperation}`;
+      }
+      if (actionKey) {
+        const actionBan = await getUserActionBan(req.user.id, actionKey);
+        if (actionBan) return res.status(403).json({
+          code: 'ACTION_BANNED', action: actionKey,
+          error: actionBan.reason ? `Bu işlem hesabınız için durduruldu: ${actionBan.reason}` : 'Bu işlem hesabınız için yönetici tarafından durduruldu',
+        });
+      }
+    }
     if (req.user.role !== 'admin' && mutation && !isProfileUpdate && !isSessionManagement && !isCreditRequest && !isMessageOperation && req.user.credits <= 0) {
-      return res.status(403).json({ error: 'İşlem yapabilmek için hesabınıza kredi yüklenmeli' });
+      return res.status(402).json({ code: 'INSUFFICIENT_CREDITS', error: 'İşlem yapabilmek için hesabınıza kredi yüklenmeli' });
     }
     next();
   } catch (err) {
@@ -189,6 +209,14 @@ function requireAdmin(req, res, next) {
 function assertCanView(req, ownerId) {
   if (req.user?.role === 'admin') return true;
   return Number(req.user?.id) === Number(ownerId);
+}
+
+async function getUserActionBan(userId, actionKey) {
+  const result = await db.pool.query(
+    'SELECT action_key, reason FROM user_action_bans WHERE user_id=$1 AND action_key=$2',
+    [userId, actionKey]
+  );
+  return result.rows[0] || null;
 }
 
 function scopeByOwner(req, requestedOwnerId = null) {
@@ -210,6 +238,15 @@ function requirePermission(permission) {
 
       // Admin remains a full-access compatibility role.
       if (req.user.role === 'admin') return next();
+
+      const actionBan = await getUserActionBan(req.user.id, permission);
+      if (actionBan) {
+        const reason = actionBan.reason;
+        return res.status(403).json({
+          code: 'ACTION_BANNED', action: permission,
+          error: reason ? `Bu işlem hesabınız için durduruldu: ${reason}` : 'Bu işlem hesabınız için yönetici tarafından durduruldu',
+        });
+      }
 
       const permissions = await getUserPermissions(req.user.id);
       if (!permissions.includes(permission)) {
@@ -238,6 +275,7 @@ module.exports = {
   requireAuth: authMiddleware,
   requireAdmin,
   assertCanView,
+  getUserActionBan,
   scopeByOwner,
   requirePermission,
 };

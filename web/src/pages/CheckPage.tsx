@@ -188,12 +188,12 @@ const [provider, setProvider] = useState<string>('clover3');   // moneris değil
         return;
     }
 
-    setLog([
-      {
-        text: `▶ ${cards.length} kart işlenecek (op=${operation}, provider=${provider || 'auto'})...`,
-        cls: 'info',
-      },
-    ]);
+setLog([
+  {
+    text: `▶ ${cards.length} kart işlenecek (op=${operation}, provider=${provider || 'auto'})...`,
+    cls: 'info',
+  },
+]);
     setResults([]);
     setStats({ total: cards.length, live: 0, dead: 0, error: 0, processed: 0 });
     setProgress(0);
@@ -415,6 +415,12 @@ const [provider, setProvider] = useState<string>('clover3');   // moneris değil
         <div className="rounded border border-warn/40 bg-warn/10 p-2 text-[11px] text-warn mb-3">
           ⚠️ Preauth modunda her kart için $X bloke oluşur. Otomatik void
           yapılmaz — kartlar sayfasından manuel void/refund yapabilirsin.
+        </div>
+      )}
+
+      {provider === 'clover3' && (
+        <div role="status" className="mb-3 rounded border border-amber-400/30 bg-amber-500/10 p-2 text-[11px] text-amber-200">
+          Clover toplu kontrol bu sayfada desteklenmiyor. Clover ödemeleri POS ekranında hosted iFrame ile üretilen token üzerinden yürütülür.
         </div>
       )}
 

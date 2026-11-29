@@ -1,0 +1,1575 @@
+{
+  "info": {
+    "name": "Manager - All Payment Providers",
+    "description": "Tüm statik payment provider keyleri, kayıtlı runtime providerlar ve hosted/tokenized/terminal API akışları. Bu koleksiyon istek göndermez. Sale/preauth/capture/refund/void istekleri gerçek sağlayıcı işlemi başlatabilir. Kart numarası/CVV alanları yoktur; yalnızca sağlayıcı tokenları veya hosted terminal akışı kullanılır.",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "auth": {
+    "type": "bearer",
+    "bearer": [
+      {
+        "key": "token",
+        "value": "{{token}}",
+        "type": "string"
+      }
+    ]
+  },
+  "variable": [
+    {
+      "key": "baseUrl",
+      "value": "http://localhost:3000/api"
+    },
+    {
+      "key": "appOrigin",
+      "value": "https://your-app.example"
+    },
+    {
+      "key": "username",
+      "value": ""
+    },
+    {
+      "key": "password",
+      "value": ""
+    },
+    {
+      "key": "token",
+      "value": ""
+    },
+    {
+      "key": "providerKey",
+      "value": "authorize-hamza"
+    },
+    {
+      "key": "paymentMethodId",
+      "value": ""
+    },
+    {
+      "key": "cloverToken",
+      "value": ""
+    },
+    {
+      "key": "geniusToken",
+      "value": ""
+    },
+    {
+      "key": "authorizeOpaqueValue",
+      "value": ""
+    },
+    {
+      "key": "terminalDeviceId",
+      "value": ""
+    },
+    {
+      "key": "amount",
+      "value": "1.00"
+    },
+    {
+      "key": "currency",
+      "value": "USD"
+    },
+    {
+      "key": "stripeSessionId",
+      "value": ""
+    },
+    {
+      "key": "paypalOrderId",
+      "value": ""
+    },
+    {
+      "key": "paypalPayerId",
+      "value": ""
+    },
+    {
+      "key": "paymentId",
+      "value": ""
+    },
+    {
+      "key": "creditRequestId",
+      "value": ""
+    }
+  ],
+  "item": [
+    {
+      "name": "Authentication and provider catalog",
+      "item": [
+        {
+          "name": "API health",
+          "request": {
+            "method": "GET",
+            "url": "{{baseUrl}}/health",
+            "description": "API/veritabanı readiness kontrolü; sağlayıcıya ödeme isteği göndermez.",
+            "auth": {
+              "type": "noauth"
+            }
+          }
+        },
+        {
+          "name": "Login (save bearer token)",
+          "request": {
+            "method": "POST",
+            "url": "{{baseUrl}}/auth/login",
+            "description": "",
+            "auth": {
+              "type": "noauth"
+            },
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"username\": \"{{username}}\",\n  \"password\": \"{{password}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.response.code === 200) {",
+                  "  const body = pm.response.json();",
+                  "  if (body.token) pm.collectionVariables.set('token', body.token);",
+                  "}"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "List active POS providers",
+          "request": {
+            "method": "GET",
+            "url": "{{baseUrl}}/pos/providers",
+            "description": "POS ekranında kullanılabilir providerları ve capability listesini döndürür."
+          }
+        },
+        {
+          "name": "Admin: list configured and runtime providers",
+          "request": {
+            "method": "GET",
+            "url": "{{baseUrl}}/admin/providers",
+            "description": "Yönetici yetkisi gerektirir. Secret değerlerini döndürmez."
+          }
+        },
+        {
+          "name": "Capabilities for selected provider",
+          "request": {
+            "method": "GET",
+            "url": "{{baseUrl}}/payments/merchant/capabilities?providerKey={{providerKey}}",
+            "description": "providerKey değişkenini katalogdan gelen key ile ayarlayın; büyük/küçük harf korunur."
+          }
+        },
+        {
+          "name": "List my POS transactions",
+          "request": {
+            "method": "GET",
+            "url": "{{baseUrl}}/pos/transactions?limit=20",
+            "description": ""
+          }
+        }
+      ]
+    },
+    {
+      "name": "Provider-specific hosted and terminal flows",
+      "item": [
+        {
+          "name": "authorize-hamza (authorize)",
+          "item": [
+            {
+              "name": "Capabilities",
+              "request": {
+                "method": "GET",
+                "url": "{{baseUrl}}/payments/merchant/capabilities?providerKey=authorize-hamza",
+                "description": "Provider authorize-hamza için desteklenen işlemler."
+              }
+            },
+            {
+              "name": "Authorize.Net Accept hosted config",
+              "request": {
+                "method": "GET",
+                "url": "{{baseUrl}}/pos/providers/authorize-hamza/authorize-hosted-config",
+                "description": "Yalnızca Accept.js hosted form için gerekli public apiLoginId/clientKey döner. Transaction Key sunucu tarafında kalır."
+              }
+            },
+            {
+              "name": "Sale (provider call)",
+              "request": {
+                "method": "POST",
+                "url": "{{baseUrl}}/payments/merchant/sale",
+                "description": "Bu istek yalnızca Authorize.Net Accept hosted/tokenized akışının verdiği opaqueData değerini kabul eder. Gönderildiğinde sağlayıcıda gerçek satış başlatılabilir.",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  }
+                ],
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"providerKey\": \"authorize-hamza\",\n  \"amount\": \"{{amount}}\",\n  \"currency\": \"{{currency}}\",\n  \"opaqueData\": {\n    \"dataDescriptor\": \"COMMON.ACCEPT.INAPP.PAYMENT\",\n    \"dataValue\": \"{{authorizeOpaqueValue}}\"\n  }\n}",
+                  "options": {
+                    "raw": {
+                      "language": "json"
+                    }
+                  }
+                }
+              }
+            },
+            {
+              "name": "Preauthorization (provider call)",
+              "request": {
+                "method": "POST",
+                "url": "{{baseUrl}}/payments/merchant/preauth",
+                "description": "Bu istek yalnızca Authorize.Net Accept hosted/tokenized akışının verdiği opaqueData değerini kabul eder. Gönderildiğinde sağlayıcıda gerçek provizyon başlatılabilir.",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  }
+                ],
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"providerKey\": \"authorize-hamza\",\n  \"amount\": \"{{amount}}\",\n  \"currency\": \"{{currency}}\",\n  \"opaqueData\": {\n    \"dataDescriptor\": \"COMMON.ACCEPT.INAPP.PAYMENT\",\n    \"dataValue\": \"{{authorizeOpaqueValue}}\"\n  }\n}",
+                  "options": {
+                    "raw": {
+                      "language": "json"
+                    }
+                  }
+                }
+              }
+            }
+          ]
+        },
+        {
+          "name": "hintli (authorize)",
+          "item": [
+            {
+              "name": "Capabilities",
+              "request": {
+                "method": "GET",
+                "url": "{{baseUrl}}/payments/merchant/capabilities?providerKey=hintli",
+                "description": "Provider hintli için desteklenen işlemler."
+              }
+            },
+            {
+              "name": "Authorize.Net Accept hosted config",
+              "request": {
+                "method": "GET",
+                "url": "{{baseUrl}}/pos/providers/hintli/authorize-hosted-config",
+                "description": "Yalnızca Accept.js hosted form için gerekli public apiLoginId/clientKey döner. Transaction Key sunucu tarafında kalır."
+              }
+            },
+            {
+              "name": "Sale (provider call)",
+              "request": {
+                "method": "POST",
+                "url": "{{baseUrl}}/payments/merchant/sale",
+                "description": "Bu istek yalnızca Authorize.Net Accept hosted/tokenized akışının verdiği opaqueData değerini kabul eder. Gönderildiğinde sağlayıcıda gerçek satış başlatılabilir.",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  }
+                ],
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"providerKey\": \"hintli\",\n  \"amount\": \"{{amount}}\",\n  \"currency\": \"{{currency}}\",\n  \"opaqueData\": {\n    \"dataDescriptor\": \"COMMON.ACCEPT.INAPP.PAYMENT\",\n    \"dataValue\": \"{{authorizeOpaqueValue}}\"\n  }\n}",
+                  "options": {
+                    "raw": {
+                      "language": "json"
+                    }
+                  }
+                }
+              }
+            },
+            {
+              "name": "Preauthorization (provider call)",
+              "request": {
+                "method": "POST",
+                "url": "{{baseUrl}}/payments/merchant/preauth",
+                "description": "Bu istek yalnızca Authorize.Net Accept hosted/tokenized akışının verdiği opaqueData değerini kabul eder. Gönderildiğinde sağlayıcıda gerçek provizyon başlatılabilir.",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  }
+                ],
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"providerKey\": \"hintli\",\n  \"amount\": \"{{amount}}\",\n  \"currency\": \"{{currency}}\",\n  \"opaqueData\": {\n    \"dataDescriptor\": \"COMMON.ACCEPT.INAPP.PAYMENT\",\n    \"dataValue\": \"{{authorizeOpaqueValue}}\"\n  }\n}",
+                  "options": {
+                    "raw": {
+                      "language": "json"
+                    }
+                  }
+                }
+              }
+            }
+          ]
+        },
+        {
+          "name": "diamondscafford (authorize)",
+          "item": [
+            {
+              "name": "Capabilities",
+              "request": {
+                "method": "GET",
+                "url": "{{baseUrl}}/payments/merchant/capabilities?providerKey=diamondscafford",
+                "description": "Provider diamondscafford için desteklenen işlemler."
+              }
+            },
+            {
+              "name": "Authorize.Net Accept hosted config",
+              "request": {
+                "method": "GET",
+                "url": "{{baseUrl}}/pos/providers/diamondscafford/authorize-hosted-config",
+                "description": "Yalnızca Accept.js hosted form için gerekli public apiLoginId/clientKey döner. Transaction Key sunucu tarafında kalır."
+              }
+            },
+            {
+              "name": "Sale (provider call)",
+              "request": {
+                "method": "POST",
+                "url": "{{baseUrl}}/payments/merchant/sale",
+                "description": "Bu istek yalnızca Authorize.Net Accept hosted/tokenized akışının verdiği opaqueData değerini kabul eder. Gönderildiğinde sağlayıcıda gerçek satış başlatılabilir.",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  }
+                ],
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"providerKey\": \"diamondscafford\",\n  \"amount\": \"{{amount}}\",\n  \"currency\": \"{{currency}}\",\n  \"opaqueData\": {\n    \"dataDescriptor\": \"COMMON.ACCEPT.INAPP.PAYMENT\",\n    \"dataValue\": \"{{authorizeOpaqueValue}}\"\n  }\n}",
+                  "options": {
+                    "raw": {
+                      "language": "json"
+                    }
+                  }
+                }
+              }
+            },
+            {
+              "name": "Preauthorization (provider call)",
+              "request": {
+                "method": "POST",
+                "url": "{{baseUrl}}/payments/merchant/preauth",
+                "description": "Bu istek yalnızca Authorize.Net Accept hosted/tokenized akışının verdiği opaqueData değerini kabul eder. Gönderildiğinde sağlayıcıda gerçek provizyon başlatılabilir.",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  }
+                ],
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"providerKey\": \"diamondscafford\",\n  \"amount\": \"{{amount}}\",\n  \"currency\": \"{{currency}}\",\n  \"opaqueData\": {\n    \"dataDescriptor\": \"COMMON.ACCEPT.INAPP.PAYMENT\",\n    \"dataValue\": \"{{authorizeOpaqueValue}}\"\n  }\n}",
+                  "options": {
+                    "raw": {
+                      "language": "json"
+                    }
+                  }
+                }
+              }
+            }
+          ]
+        },
+        {
+          "name": "SammyLogi (authorize)",
+          "item": [
+            {
+              "name": "Capabilities",
+              "request": {
+                "method": "GET",
+                "url": "{{baseUrl}}/payments/merchant/capabilities?providerKey=SammyLogi",
+                "description": "Provider SammyLogi için desteklenen işlemler."
+              }
+            },
+            {
+              "name": "Authorize.Net Accept hosted config",
+              "request": {
+                "method": "GET",
+                "url": "{{baseUrl}}/pos/providers/SammyLogi/authorize-hosted-config",
+                "description": "Yalnızca Accept.js hosted form için gerekli public apiLoginId/clientKey döner. Transaction Key sunucu tarafında kalır."
+              }
+            },
+            {
+              "name": "Sale (provider call)",
+              "request": {
+                "method": "POST",
+                "url": "{{baseUrl}}/payments/merchant/sale",
+                "description": "Bu istek yalnızca Authorize.Net Accept hosted/tokenized akışının verdiği opaqueData değerini kabul eder. Gönderildiğinde sağlayıcıda gerçek satış başlatılabilir.",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  }
+                ],
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"providerKey\": \"SammyLogi\",\n  \"amount\": \"{{amount}}\",\n  \"currency\": \"{{currency}}\",\n  \"opaqueData\": {\n    \"dataDescriptor\": \"COMMON.ACCEPT.INAPP.PAYMENT\",\n    \"dataValue\": \"{{authorizeOpaqueValue}}\"\n  }\n}",
+                  "options": {
+                    "raw": {
+                      "language": "json"
+                    }
+                  }
+                }
+              }
+            },
+            {
+              "name": "Preauthorization (provider call)",
+              "request": {
+                "method": "POST",
+                "url": "{{baseUrl}}/payments/merchant/preauth",
+                "description": "Bu istek yalnızca Authorize.Net Accept hosted/tokenized akışının verdiği opaqueData değerini kabul eder. Gönderildiğinde sağlayıcıda gerçek provizyon başlatılabilir.",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  }
+                ],
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"providerKey\": \"SammyLogi\",\n  \"amount\": \"{{amount}}\",\n  \"currency\": \"{{currency}}\",\n  \"opaqueData\": {\n    \"dataDescriptor\": \"COMMON.ACCEPT.INAPP.PAYMENT\",\n    \"dataValue\": \"{{authorizeOpaqueValue}}\"\n  }\n}",
+                  "options": {
+                    "raw": {
+                      "language": "json"
+                    }
+                  }
+                }
+              }
+            }
+          ]
+        },
+        {
+          "name": "acaysoftware (authorize)",
+          "item": [
+            {
+              "name": "Capabilities",
+              "request": {
+                "method": "GET",
+                "url": "{{baseUrl}}/payments/merchant/capabilities?providerKey=acaysoftware",
+                "description": "Provider acaysoftware için desteklenen işlemler."
+              }
+            },
+            {
+              "name": "Authorize.Net Accept hosted config",
+              "request": {
+                "method": "GET",
+                "url": "{{baseUrl}}/pos/providers/acaysoftware/authorize-hosted-config",
+                "description": "Yalnızca Accept.js hosted form için gerekli public apiLoginId/clientKey döner. Transaction Key sunucu tarafında kalır."
+              }
+            },
+            {
+              "name": "Sale (provider call)",
+              "request": {
+                "method": "POST",
+                "url": "{{baseUrl}}/payments/merchant/sale",
+                "description": "Bu istek yalnızca Authorize.Net Accept hosted/tokenized akışının verdiği opaqueData değerini kabul eder. Gönderildiğinde sağlayıcıda gerçek satış başlatılabilir.",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  }
+                ],
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"providerKey\": \"acaysoftware\",\n  \"amount\": \"{{amount}}\",\n  \"currency\": \"{{currency}}\",\n  \"opaqueData\": {\n    \"dataDescriptor\": \"COMMON.ACCEPT.INAPP.PAYMENT\",\n    \"dataValue\": \"{{authorizeOpaqueValue}}\"\n  }\n}",
+                  "options": {
+                    "raw": {
+                      "language": "json"
+                    }
+                  }
+                }
+              }
+            },
+            {
+              "name": "Preauthorization (provider call)",
+              "request": {
+                "method": "POST",
+                "url": "{{baseUrl}}/payments/merchant/preauth",
+                "description": "Bu istek yalnızca Authorize.Net Accept hosted/tokenized akışının verdiği opaqueData değerini kabul eder. Gönderildiğinde sağlayıcıda gerçek provizyon başlatılabilir.",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  }
+                ],
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"providerKey\": \"acaysoftware\",\n  \"amount\": \"{{amount}}\",\n  \"currency\": \"{{currency}}\",\n  \"opaqueData\": {\n    \"dataDescriptor\": \"COMMON.ACCEPT.INAPP.PAYMENT\",\n    \"dataValue\": \"{{authorizeOpaqueValue}}\"\n  }\n}",
+                  "options": {
+                    "raw": {
+                      "language": "json"
+                    }
+                  }
+                }
+              }
+            }
+          ]
+        },
+        {
+          "name": "clover3 (clover)",
+          "item": [
+            {
+              "name": "Capabilities",
+              "request": {
+                "method": "GET",
+                "url": "{{baseUrl}}/payments/merchant/capabilities?providerKey=clover3",
+                "description": "Provider clover3 için desteklenen işlemler."
+              }
+            },
+            {
+              "name": "Clover Hosted iFrame config",
+              "request": {
+                "method": "GET",
+                "url": "{{baseUrl}}/pos/providers/clover3/clover-hosted-config",
+                "description": "Hosted iframe için publicKey ve merchantId döner. Private key sunucu tarafında kalır."
+              }
+            },
+            {
+              "name": "Sale (provider call)",
+              "request": {
+                "method": "POST",
+                "url": "{{baseUrl}}/payments/merchant/sale",
+                "description": "Bu istek Clover Hosted iFrame tarafından üretilmiş clv_ tokenı ister. PAN/CVV göndermeyin. Gönderildiğinde sağlayıcıda gerçek satış başlatılabilir.",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  }
+                ],
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"providerKey\": \"clover3\",\n  \"amount\": \"{{amount}}\",\n  \"currency\": \"{{currency}}\",\n  \"paymentMethodId\": \"{{cloverToken}}\"\n}",
+                  "options": {
+                    "raw": {
+                      "language": "json"
+                    }
+                  }
+                }
+              }
+            },
+            {
+              "name": "Preauthorization (provider call)",
+              "request": {
+                "method": "POST",
+                "url": "{{baseUrl}}/payments/merchant/preauth",
+                "description": "Bu istek Clover Hosted iFrame tarafından üretilmiş clv_ tokenı ister. PAN/CVV göndermeyin. Gönderildiğinde sağlayıcıda gerçek provizyon başlatılabilir.",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  }
+                ],
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"providerKey\": \"clover3\",\n  \"amount\": \"{{amount}}\",\n  \"currency\": \"{{currency}}\",\n  \"paymentMethodId\": \"{{cloverToken}}\"\n}",
+                  "options": {
+                    "raw": {
+                      "language": "json"
+                    }
+                  }
+                }
+              }
+            }
+          ]
+        },
+        {
+          "name": "BOOSTEDEURO (clover)",
+          "item": [
+            {
+              "name": "Capabilities",
+              "request": {
+                "method": "GET",
+                "url": "{{baseUrl}}/payments/merchant/capabilities?providerKey=BOOSTEDEURO",
+                "description": "Provider BOOSTEDEURO için desteklenen işlemler."
+              }
+            },
+            {
+              "name": "Clover Hosted iFrame config",
+              "request": {
+                "method": "GET",
+                "url": "{{baseUrl}}/pos/providers/BOOSTEDEURO/clover-hosted-config",
+                "description": "Hosted iframe için publicKey ve merchantId döner. Private key sunucu tarafında kalır."
+              }
+            },
+            {
+              "name": "Sale (provider call)",
+              "request": {
+                "method": "POST",
+                "url": "{{baseUrl}}/payments/merchant/sale",
+                "description": "Bu istek Clover Hosted iFrame tarafından üretilmiş clv_ tokenı ister. PAN/CVV göndermeyin. Gönderildiğinde sağlayıcıda gerçek satış başlatılabilir.",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  }
+                ],
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"providerKey\": \"BOOSTEDEURO\",\n  \"amount\": \"{{amount}}\",\n  \"currency\": \"{{currency}}\",\n  \"paymentMethodId\": \"{{cloverToken}}\"\n}",
+                  "options": {
+                    "raw": {
+                      "language": "json"
+                    }
+                  }
+                }
+              }
+            },
+            {
+              "name": "Preauthorization (provider call)",
+              "request": {
+                "method": "POST",
+                "url": "{{baseUrl}}/payments/merchant/preauth",
+                "description": "Bu istek Clover Hosted iFrame tarafından üretilmiş clv_ tokenı ister. PAN/CVV göndermeyin. Gönderildiğinde sağlayıcıda gerçek provizyon başlatılabilir.",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  }
+                ],
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"providerKey\": \"BOOSTEDEURO\",\n  \"amount\": \"{{amount}}\",\n  \"currency\": \"{{currency}}\",\n  \"paymentMethodId\": \"{{cloverToken}}\"\n}",
+                  "options": {
+                    "raw": {
+                      "language": "json"
+                    }
+                  }
+                }
+              }
+            }
+          ]
+        },
+        {
+          "name": "acaysoftware-clover (clover)",
+          "item": [
+            {
+              "name": "Capabilities",
+              "request": {
+                "method": "GET",
+                "url": "{{baseUrl}}/payments/merchant/capabilities?providerKey=acaysoftware-clover",
+                "description": "Provider acaysoftware-clover için desteklenen işlemler."
+              }
+            },
+            {
+              "name": "Clover Hosted iFrame config",
+              "request": {
+                "method": "GET",
+                "url": "{{baseUrl}}/pos/providers/acaysoftware-clover/clover-hosted-config",
+                "description": "Hosted iframe için publicKey ve merchantId döner. Private key sunucu tarafında kalır."
+              }
+            },
+            {
+              "name": "Sale (provider call)",
+              "request": {
+                "method": "POST",
+                "url": "{{baseUrl}}/payments/merchant/sale",
+                "description": "Bu istek Clover Hosted iFrame tarafından üretilmiş clv_ tokenı ister. PAN/CVV göndermeyin. Gönderildiğinde sağlayıcıda gerçek satış başlatılabilir.",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  }
+                ],
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"providerKey\": \"acaysoftware-clover\",\n  \"amount\": \"{{amount}}\",\n  \"currency\": \"{{currency}}\",\n  \"paymentMethodId\": \"{{cloverToken}}\"\n}",
+                  "options": {
+                    "raw": {
+                      "language": "json"
+                    }
+                  }
+                }
+              }
+            },
+            {
+              "name": "Preauthorization (provider call)",
+              "request": {
+                "method": "POST",
+                "url": "{{baseUrl}}/payments/merchant/preauth",
+                "description": "Bu istek Clover Hosted iFrame tarafından üretilmiş clv_ tokenı ister. PAN/CVV göndermeyin. Gönderildiğinde sağlayıcıda gerçek provizyon başlatılabilir.",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  }
+                ],
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"providerKey\": \"acaysoftware-clover\",\n  \"amount\": \"{{amount}}\",\n  \"currency\": \"{{currency}}\",\n  \"paymentMethodId\": \"{{cloverToken}}\"\n}",
+                  "options": {
+                    "raw": {
+                      "language": "json"
+                    }
+                  }
+                }
+              }
+            }
+          ]
+        },
+        {
+          "name": "SNSAUTO (clover)",
+          "item": [
+            {
+              "name": "Capabilities",
+              "request": {
+                "method": "GET",
+                "url": "{{baseUrl}}/payments/merchant/capabilities?providerKey=SNSAUTO",
+                "description": "Provider SNSAUTO için desteklenen işlemler."
+              }
+            },
+            {
+              "name": "Clover Hosted iFrame config",
+              "request": {
+                "method": "GET",
+                "url": "{{baseUrl}}/pos/providers/SNSAUTO/clover-hosted-config",
+                "description": "Hosted iframe için publicKey ve merchantId döner. Private key sunucu tarafında kalır."
+              }
+            },
+            {
+              "name": "Sale (provider call)",
+              "request": {
+                "method": "POST",
+                "url": "{{baseUrl}}/payments/merchant/sale",
+                "description": "Bu istek Clover Hosted iFrame tarafından üretilmiş clv_ tokenı ister. PAN/CVV göndermeyin. Gönderildiğinde sağlayıcıda gerçek satış başlatılabilir.",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  }
+                ],
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"providerKey\": \"SNSAUTO\",\n  \"amount\": \"{{amount}}\",\n  \"currency\": \"{{currency}}\",\n  \"paymentMethodId\": \"{{cloverToken}}\"\n}",
+                  "options": {
+                    "raw": {
+                      "language": "json"
+                    }
+                  }
+                }
+              }
+            },
+            {
+              "name": "Preauthorization (provider call)",
+              "request": {
+                "method": "POST",
+                "url": "{{baseUrl}}/payments/merchant/preauth",
+                "description": "Bu istek Clover Hosted iFrame tarafından üretilmiş clv_ tokenı ister. PAN/CVV göndermeyin. Gönderildiğinde sağlayıcıda gerçek provizyon başlatılabilir.",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  }
+                ],
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"providerKey\": \"SNSAUTO\",\n  \"amount\": \"{{amount}}\",\n  \"currency\": \"{{currency}}\",\n  \"paymentMethodId\": \"{{cloverToken}}\"\n}",
+                  "options": {
+                    "raw": {
+                      "language": "json"
+                    }
+                  }
+                }
+              }
+            }
+          ]
+        },
+        {
+          "name": "mykanos (clover)",
+          "item": [
+            {
+              "name": "Capabilities",
+              "request": {
+                "method": "GET",
+                "url": "{{baseUrl}}/payments/merchant/capabilities?providerKey=mykanos",
+                "description": "Provider mykanos için desteklenen işlemler."
+              }
+            },
+            {
+              "name": "Clover Hosted iFrame config",
+              "request": {
+                "method": "GET",
+                "url": "{{baseUrl}}/pos/providers/mykanos/clover-hosted-config",
+                "description": "Hosted iframe için publicKey ve merchantId döner. Private key sunucu tarafında kalır."
+              }
+            },
+            {
+              "name": "Sale (provider call)",
+              "request": {
+                "method": "POST",
+                "url": "{{baseUrl}}/payments/merchant/sale",
+                "description": "Bu istek Clover Hosted iFrame tarafından üretilmiş clv_ tokenı ister. PAN/CVV göndermeyin. Gönderildiğinde sağlayıcıda gerçek satış başlatılabilir.",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  }
+                ],
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"providerKey\": \"mykanos\",\n  \"amount\": \"{{amount}}\",\n  \"currency\": \"{{currency}}\",\n  \"paymentMethodId\": \"{{cloverToken}}\"\n}",
+                  "options": {
+                    "raw": {
+                      "language": "json"
+                    }
+                  }
+                }
+              }
+            },
+            {
+              "name": "Preauthorization (provider call)",
+              "request": {
+                "method": "POST",
+                "url": "{{baseUrl}}/payments/merchant/preauth",
+                "description": "Bu istek Clover Hosted iFrame tarafından üretilmiş clv_ tokenı ister. PAN/CVV göndermeyin. Gönderildiğinde sağlayıcıda gerçek provizyon başlatılabilir.",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  }
+                ],
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"providerKey\": \"mykanos\",\n  \"amount\": \"{{amount}}\",\n  \"currency\": \"{{currency}}\",\n  \"paymentMethodId\": \"{{cloverToken}}\"\n}",
+                  "options": {
+                    "raw": {
+                      "language": "json"
+                    }
+                  }
+                }
+              }
+            }
+          ]
+        },
+        {
+          "name": "ramazanauto (clover)",
+          "item": [
+            {
+              "name": "Capabilities",
+              "request": {
+                "method": "GET",
+                "url": "{{baseUrl}}/payments/merchant/capabilities?providerKey=ramazanauto",
+                "description": "Provider ramazanauto için desteklenen işlemler."
+              }
+            },
+            {
+              "name": "Clover Hosted iFrame config",
+              "request": {
+                "method": "GET",
+                "url": "{{baseUrl}}/pos/providers/ramazanauto/clover-hosted-config",
+                "description": "Hosted iframe için publicKey ve merchantId döner. Private key sunucu tarafında kalır."
+              }
+            },
+            {
+              "name": "Sale (provider call)",
+              "request": {
+                "method": "POST",
+                "url": "{{baseUrl}}/payments/merchant/sale",
+                "description": "Bu istek Clover Hosted iFrame tarafından üretilmiş clv_ tokenı ister. PAN/CVV göndermeyin. Gönderildiğinde sağlayıcıda gerçek satış başlatılabilir.",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  }
+                ],
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"providerKey\": \"ramazanauto\",\n  \"amount\": \"{{amount}}\",\n  \"currency\": \"{{currency}}\",\n  \"paymentMethodId\": \"{{cloverToken}}\"\n}",
+                  "options": {
+                    "raw": {
+                      "language": "json"
+                    }
+                  }
+                }
+              }
+            },
+            {
+              "name": "Preauthorization (provider call)",
+              "request": {
+                "method": "POST",
+                "url": "{{baseUrl}}/payments/merchant/preauth",
+                "description": "Bu istek Clover Hosted iFrame tarafından üretilmiş clv_ tokenı ister. PAN/CVV göndermeyin. Gönderildiğinde sağlayıcıda gerçek provizyon başlatılabilir.",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  }
+                ],
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"providerKey\": \"ramazanauto\",\n  \"amount\": \"{{amount}}\",\n  \"currency\": \"{{currency}}\",\n  \"paymentMethodId\": \"{{cloverToken}}\"\n}",
+                  "options": {
+                    "raw": {
+                      "language": "json"
+                    }
+                  }
+                }
+              }
+            }
+          ]
+        },
+        {
+          "name": "stripe (stripe)",
+          "item": [
+            {
+              "name": "Capabilities",
+              "request": {
+                "method": "GET",
+                "url": "{{baseUrl}}/payments/merchant/capabilities?providerKey=stripe",
+                "description": "Provider stripe için desteklenen işlemler."
+              }
+            },
+            {
+              "name": "Create hosted subscription checkout",
+              "request": {
+                "method": "POST",
+                "url": "{{baseUrl}}/payments/stripe/checkout-session",
+                "description": "Stripe Checkout URL üretir; kart girişi Stripe sayfasında tamamlanır. İstek checkout oturumu oluşturur.",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  }
+                ],
+                "body": {
+                  "mode": "raw",
+                  "raw": "{}",
+                  "options": {
+                    "raw": {
+                      "language": "json"
+                    }
+                  }
+                }
+              }
+            },
+            {
+              "name": "Get hosted checkout status",
+              "request": {
+                "method": "GET",
+                "url": "{{baseUrl}}/payments/stripe/checkout-session/{{stripeSessionId}}/status",
+                "description": "Yalnızca oturum sahibinin checkout durumunu getirir."
+              }
+            },
+            {
+              "name": "Sale (provider call)",
+              "request": {
+                "method": "POST",
+                "url": "{{baseUrl}}/payments/merchant/sale",
+                "description": "paymentMethodId alanına sağlayıcının hosted/tokenized akışında ürettiği tokenı girin; PAN/CVV göndermeyin. Gönderildiğinde sağlayıcıda gerçek satış başlatılabilir.",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  }
+                ],
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"providerKey\": \"stripe\",\n  \"amount\": \"{{amount}}\",\n  \"currency\": \"{{currency}}\",\n  \"paymentMethodId\": \"{{paymentMethodId}}\"\n}",
+                  "options": {
+                    "raw": {
+                      "language": "json"
+                    }
+                  }
+                }
+              }
+            },
+            {
+              "name": "Preauthorization (provider call)",
+              "request": {
+                "method": "POST",
+                "url": "{{baseUrl}}/payments/merchant/preauth",
+                "description": "paymentMethodId alanına sağlayıcının hosted/tokenized akışında ürettiği tokenı girin; PAN/CVV göndermeyin. Gönderildiğinde sağlayıcıda gerçek provizyon başlatılabilir.",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  }
+                ],
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"providerKey\": \"stripe\",\n  \"amount\": \"{{amount}}\",\n  \"currency\": \"{{currency}}\",\n  \"paymentMethodId\": \"{{paymentMethodId}}\"\n}",
+                  "options": {
+                    "raw": {
+                      "language": "json"
+                    }
+                  }
+                }
+              }
+            }
+          ]
+        },
+        {
+          "name": "moneris (moneris)",
+          "item": [
+            {
+              "name": "Capabilities",
+              "request": {
+                "method": "GET",
+                "url": "{{baseUrl}}/payments/merchant/capabilities?providerKey=moneris",
+                "description": "Provider moneris için desteklenen işlemler."
+              }
+            },
+            {
+              "name": "Sale (provider call)",
+              "request": {
+                "method": "POST",
+                "url": "{{baseUrl}}/payments/merchant/sale",
+                "description": "Önce Moneris Hosted Tokenization ile token alın. Kart verisini Postman üzerinden göndermeyin. Gönderildiğinde sağlayıcıda gerçek satış başlatılabilir.",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  }
+                ],
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"providerKey\": \"moneris\",\n  \"amount\": \"{{amount}}\",\n  \"currency\": \"{{currency}}\",\n  \"paymentMethodId\": \"{{paymentMethodId}}\"\n}",
+                  "options": {
+                    "raw": {
+                      "language": "json"
+                    }
+                  }
+                }
+              }
+            },
+            {
+              "name": "Preauthorization (provider call)",
+              "request": {
+                "method": "POST",
+                "url": "{{baseUrl}}/payments/merchant/preauth",
+                "description": "Önce Moneris Hosted Tokenization ile token alın. Kart verisini Postman üzerinden göndermeyin. Gönderildiğinde sağlayıcıda gerçek provizyon başlatılabilir.",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  }
+                ],
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"providerKey\": \"moneris\",\n  \"amount\": \"{{amount}}\",\n  \"currency\": \"{{currency}}\",\n  \"paymentMethodId\": \"{{paymentMethodId}}\"\n}",
+                  "options": {
+                    "raw": {
+                      "language": "json"
+                    }
+                  }
+                }
+              }
+            }
+          ]
+        },
+        {
+          "name": "mypos (mypos)",
+          "item": [
+            {
+              "name": "Capabilities",
+              "request": {
+                "method": "GET",
+                "url": "{{baseUrl}}/payments/merchant/capabilities?providerKey=mypos",
+                "description": "Provider mypos için desteklenen işlemler."
+              }
+            },
+            {
+              "name": "Start terminal sale",
+              "request": {
+                "method": "POST",
+                "url": "{{baseUrl}}/pos/payments",
+                "description": "myPOS terminaline gerçek işlem gönderebilir. Yalnızca test terminalinde kullanın.",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  }
+                ],
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"providerKey\": \"mypos\",\n  \"operation\": \"sale\",\n  \"paymentMethodId\": \"{{terminalDeviceId}}\",\n  \"amount\": \"{{amount}}\",\n  \"currency\": \"{{currency}}\"\n}",
+                  "options": {
+                    "raw": {
+                      "language": "json"
+                    }
+                  }
+                }
+              }
+            }
+          ]
+        },
+        {
+          "name": "paypal (paypal)",
+          "item": [
+            {
+              "name": "Capabilities",
+              "request": {
+                "method": "GET",
+                "url": "{{baseUrl}}/payments/merchant/capabilities?providerKey=paypal",
+                "description": "Provider paypal için desteklenen işlemler."
+              }
+            },
+            {
+              "name": "Create hosted checkout",
+              "request": {
+                "method": "POST",
+                "url": "{{baseUrl}}/payments/paypal/checkout-session",
+                "description": "PayPal hosted checkout oturumu oluşturur. Dönen approval URL tarayıcıda tamamlanır.",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  }
+                ],
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"providerKey\": \"paypal\",\n  \"amount\": \"{{amount}}\",\n  \"currency\": \"{{currency}}\"\n}",
+                  "options": {
+                    "raw": {
+                      "language": "json"
+                    }
+                  }
+                }
+              }
+            },
+            {
+              "name": "Capture approved PayPal order",
+              "request": {
+                "method": "POST",
+                "url": "{{baseUrl}}/payments/paypal/capture",
+                "description": "Onaylanmış PayPal siparişini tahsil eder; gerçek tahsilat başlatabilir.",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  }
+                ],
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"providerKey\": \"paypal\",\n  \"orderId\": \"{{paypalOrderId}}\",\n  \"payerId\": \"{{paypalPayerId}}\"\n}",
+                  "options": {
+                    "raw": {
+                      "language": "json"
+                    }
+                  }
+                }
+              }
+            }
+          ]
+        },
+        {
+          "name": "paypalDiamondNvp (paypal-nvp)",
+          "item": [
+            {
+              "name": "Capabilities",
+              "request": {
+                "method": "GET",
+                "url": "{{baseUrl}}/payments/merchant/capabilities?providerKey=paypalDiamondNvp",
+                "description": "Provider paypalDiamondNvp için desteklenen işlemler."
+              }
+            },
+            {
+              "name": "Create hosted checkout",
+              "request": {
+                "method": "POST",
+                "url": "{{baseUrl}}/payments/paypal/checkout-session",
+                "description": "PayPal hosted checkout oturumu oluşturur. Dönen approval URL tarayıcıda tamamlanır.",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  }
+                ],
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"providerKey\": \"paypalDiamondNvp\",\n  \"amount\": \"{{amount}}\",\n  \"currency\": \"{{currency}}\"\n}",
+                  "options": {
+                    "raw": {
+                      "language": "json"
+                    }
+                  }
+                }
+              }
+            },
+            {
+              "name": "Capture approved PayPal order",
+              "request": {
+                "method": "POST",
+                "url": "{{baseUrl}}/payments/paypal/capture",
+                "description": "Onaylanmış PayPal siparişini tahsil eder; gerçek tahsilat başlatabilir.",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  }
+                ],
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"providerKey\": \"paypalDiamondNvp\",\n  \"orderId\": \"{{paypalOrderId}}\",\n  \"payerId\": \"{{paypalPayerId}}\"\n}",
+                  "options": {
+                    "raw": {
+                      "language": "json"
+                    }
+                  }
+                }
+              }
+            }
+          ]
+        },
+        {
+          "name": "globalpayments-genius (globalpayments-genius)",
+          "item": [
+            {
+              "name": "Capabilities",
+              "request": {
+                "method": "GET",
+                "url": "{{baseUrl}}/payments/merchant/capabilities?providerKey=globalpayments-genius",
+                "description": "Provider globalpayments-genius için desteklenen işlemler."
+              }
+            },
+            {
+              "name": "Issue hosted tokenization access token",
+              "request": {
+                "method": "POST",
+                "url": "{{baseUrl}}/pos/providers/globalpayments-genius/hosted-token",
+                "description": "Kısa ömürlü, tokenization-only access token üretir. Cevabı kaydetmeyin; Hosted Fields istemci akışı için kullanılır.",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  }
+                ],
+                "body": {
+                  "mode": "raw",
+                  "raw": "{}",
+                  "options": {
+                    "raw": {
+                      "language": "json"
+                    }
+                  }
+                }
+              }
+            },
+            {
+              "name": "Sale (provider call)",
+              "request": {
+                "method": "POST",
+                "url": "{{baseUrl}}/payments/merchant/sale",
+                "description": "paymentMethodId alanına sağlayıcının hosted/tokenized akışında ürettiği tokenı girin; PAN/CVV göndermeyin. Gönderildiğinde sağlayıcıda gerçek satış başlatılabilir.",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  }
+                ],
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"providerKey\": \"globalpayments-genius\",\n  \"amount\": \"{{amount}}\",\n  \"currency\": \"{{currency}}\",\n  \"paymentMethodId\": \"{{geniusToken}}\"\n}",
+                  "options": {
+                    "raw": {
+                      "language": "json"
+                    }
+                  }
+                }
+              }
+            },
+            {
+              "name": "Preauthorization (provider call)",
+              "request": {
+                "method": "POST",
+                "url": "{{baseUrl}}/payments/merchant/preauth",
+                "description": "paymentMethodId alanına sağlayıcının hosted/tokenized akışında ürettiği tokenı girin; PAN/CVV göndermeyin. Gönderildiğinde sağlayıcıda gerçek provizyon başlatılabilir.",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  }
+                ],
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"providerKey\": \"globalpayments-genius\",\n  \"amount\": \"{{amount}}\",\n  \"currency\": \"{{currency}}\",\n  \"paymentMethodId\": \"{{geniusToken}}\"\n}",
+                  "options": {
+                    "raw": {
+                      "language": "json"
+                    }
+                  }
+                }
+              }
+            }
+          ]
+        },
+        {
+          "name": "poynt-terminal (poynt-terminal)",
+          "item": [
+            {
+              "name": "Capabilities",
+              "request": {
+                "method": "GET",
+                "url": "{{baseUrl}}/payments/merchant/capabilities?providerKey=poynt-terminal",
+                "description": "Provider poynt-terminal için desteklenen işlemler."
+              }
+            },
+            {
+              "name": "Get Poynt setup",
+              "request": {
+                "method": "GET",
+                "url": "{{baseUrl}}/pos/poynt/setup",
+                "description": "",
+                "header": [
+                  {
+                    "key": "Origin",
+                    "value": "{{appOrigin}}"
+                  }
+                ]
+              }
+            },
+            {
+              "name": "Start merchant authorization",
+              "request": {
+                "method": "POST",
+                "url": "{{baseUrl}}/pos/poynt/authorize",
+                "description": "appOrigin HTTPS olmalı. Dönen URL tarayıcıda açılıp GoDaddy merchant yetkisi verilerek OAuth tamamlanır.",
+                "header": [
+                  {
+                    "key": "Origin",
+                    "value": "{{appOrigin}}"
+                  }
+                ]
+              }
+            },
+            {
+              "name": "Select discovered terminal",
+              "request": {
+                "method": "POST",
+                "url": "{{baseUrl}}/pos/poynt/terminal",
+                "description": "Get Poynt setup cevabındaki deviceId kullanılır.",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  }
+                ],
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"deviceId\": \"{{terminalDeviceId}}\"\n}",
+                  "options": {
+                    "raw": {
+                      "language": "json"
+                    }
+                  }
+                }
+              }
+            },
+            {
+              "name": "Start terminal sale",
+              "request": {
+                "method": "POST",
+                "url": "{{baseUrl}}/pos/payments",
+                "description": "Poynt terminalinde gerçek satış başlatabilir. Yalnızca yetkili test merchant/terminalde kullanın. Kart bilgisi bu isteğe eklenmez.",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  }
+                ],
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"providerKey\": \"poynt-terminal\",\n  \"operation\": \"sale\",\n  \"paymentMethodId\": \"{{terminalDeviceId}}\",\n  \"amount\": \"{{amount}}\",\n  \"currency\": \"{{currency}}\"\n}",
+                  "options": {
+                    "raw": {
+                      "language": "json"
+                    }
+                  }
+                }
+              }
+            },
+            {
+              "name": "Start terminal preauthorization",
+              "request": {
+                "method": "POST",
+                "url": "{{baseUrl}}/pos/payments",
+                "description": "Poynt terminalinde gerçek provizyon başlatabilir. Yalnızca yetkili test merchant/terminalde kullanın.",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  }
+                ],
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"providerKey\": \"poynt-terminal\",\n  \"operation\": \"preauth\",\n  \"paymentMethodId\": \"{{terminalDeviceId}}\",\n  \"amount\": \"{{amount}}\",\n  \"currency\": \"{{currency}}\"\n}",
+                  "options": {
+                    "raw": {
+                      "language": "json"
+                    }
+                  }
+                }
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "Runtime-added provider template",
+      "description": "Admin panel/API ile runtime eklenen Clover, Authorize.Net, PayPal ve PayPal NVP providerları için providerKey değişkenini /admin/providers listesindeki kayıtla değiştirin.",
+      "item": [
+        {
+          "name": "Runtime provider capabilities",
+          "request": {
+            "method": "GET",
+            "url": "{{baseUrl}}/payments/merchant/capabilities?providerKey={{providerKey}}",
+            "description": ""
+          }
+        },
+        {
+          "name": "Runtime provider tokenized sale",
+          "request": {
+            "method": "POST",
+            "url": "{{baseUrl}}/payments/merchant/sale",
+            "description": "PayPal hosted-checkout providerları bu isteği desteklemez. Clover için clv_ token, diğer token tabanlı providerlar için kendi hosted/tokenized tokenını kullanın. Canlı tahsilat başlatabilir.",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"providerKey\": \"{{providerKey}}\",\n  \"paymentMethodId\": \"{{paymentMethodId}}\",\n  \"amount\": \"{{amount}}\",\n  \"currency\": \"{{currency}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "Transaction actions (provider calls)",
+      "description": "Bunlar gerçek capture/refund/void işlemleri olabilir. Yalnızca test merchant ve test transaction ile kullanın.",
+      "item": [
+        {
+          "name": "Capture",
+          "request": {
+            "method": "POST",
+            "url": "{{baseUrl}}/payments/merchant/capture",
+            "description": "",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"providerKey\": \"{{providerKey}}\",\n  \"paymentId\": \"{{paymentId}}\",\n  \"amount\": \"{{amount}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          }
+        },
+        {
+          "name": "Refund",
+          "request": {
+            "method": "POST",
+            "url": "{{baseUrl}}/payments/merchant/refund",
+            "description": "",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"providerKey\": \"{{providerKey}}\",\n  \"paymentId\": \"{{paymentId}}\",\n  \"amount\": \"{{amount}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          }
+        },
+        {
+          "name": "Void",
+          "request": {
+            "method": "POST",
+            "url": "{{baseUrl}}/payments/merchant/void",
+            "description": "",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"providerKey\": \"{{providerKey}}\",\n  \"paymentId\": \"{{paymentId}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "Qist hosted credit checkout",
+      "description": "Qist kredi yükleme akışıdır; hosted checkout URL açılarak ödeme tamamlanır. Webhook endpointi imza doğrulaması olmadan çağrılmamalıdır.",
+      "item": [
+        {
+          "name": "Create credit request and Qist checkout",
+          "request": {
+            "method": "POST",
+            "url": "{{baseUrl}}/credit-requests",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"amount\": \"{{amount}}\",\n  \"message\": \"Postman test checkout\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "description": "Yönetici olmayan test kullanıcı hesabı gerekir. Qist hosted checkout oturumu oluşturabilir; ödeme ancak dönen checkout_url tarayıcıda tamamlanınca yapılır."
+          }
+        },
+        {
+          "name": "Recreate payment link for my pending request",
+          "request": {
+            "method": "POST",
+            "url": "{{baseUrl}}/credit-requests/{{creditRequestId}}/payment-link",
+            "description": "Yalnızca oturum sahibinin bekleyen kredi talebi için hosted checkout linki üretir."
+          }
+        },
+        {
+          "name": "Verify/sync my Qist payment status",
+          "request": {
+            "method": "GET",
+            "url": "{{baseUrl}}/credit-requests/{{creditRequestId}}/payment",
+            "description": "Qist oturumunu sunucudan doğrular ve ödeme durumunu eşitleyebilir."
+          }
+        }
+      ]
+    }
+  ]
+}

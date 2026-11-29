@@ -41,8 +41,6 @@ router.get('/provisions', authMiddleware, async (req, res) => {
 });
 
 router.post('/provisions/:id/charge', authMiddleware, requirePermission('payments.capture'), async (req, res) => {
-  let captureFee = 0;
-  let captureFeeDebited = false;
   try {
     const provisionId = Number(req.params.id);
     if (!Number.isSafeInteger(provisionId) || provisionId < 1) return res.status(400).json({ error: 'Provision ID geçersiz' });
@@ -61,34 +59,23 @@ router.post('/provisions/:id/charge', authMiddleware, requirePermission('payment
       [req.user.id, provision.rows[0].provider, provision.rows[0].network_ref]
     );
     if (!transaction.rowCount) return res.status(409).json({ error: 'İşlenebilir provider provizyonu bulunamadı' });
-    if (req.user.role !== 'admin') {
-      captureFee = await financeService.getFee('capture');
-      if (captureFee > 0) {
-        await financeService.spend({
-          userId: req.user.id, amount: captureFee, entryType: 'capture_fee',
-          referenceType: 'provision', referenceId: String(provisionId),
-          idempotencyKey: `provision-capture-fee-${req.requestId}`,
-        });
-        captureFeeDebited = true;
-      }
-    }
-    const result = await deps.paymentService.operateOnTransaction({
+    const result = await financeService.runBilledOperation({
       userId: req.user.id,
-      requestId: req.requestId,
-      transactionId: transaction.rows[0].id,
+      role: req.user.role,
       operation: 'capture',
-      amount: req.body?.amount,
-      captureMode: req.body?.mode || 'FULL_AUTH',
-      reason: req.body?.reason,
-      idempotencyKey: req.body?.idempotencyKey || req.get('Idempotency-Key'),
+      referenceId: String(provisionId),
+      idempotencyKey: `operation-capture-provision-${req.requestId}`,
+      execute: () => deps.paymentService.operateOnTransaction({
+        userId: req.user.id,
+        requestId: req.requestId,
+        transactionId: transaction.rows[0].id,
+        operation: 'capture',
+        amount: req.body?.amount,
+        captureMode: req.body?.mode || 'FULL_AUTH',
+        reason: req.body?.reason,
+        idempotencyKey: req.body?.idempotencyKey || req.get('Idempotency-Key'),
+      }),
     });
-    if (captureFeeDebited && !result.success && !result.actionRequired) {
-      await financeService.grant({
-        userId: req.user.id, amount: captureFee, entryType: 'adjustment',
-        referenceType: 'provision', referenceId: String(provisionId),
-        idempotencyKey: `provision-capture-refund-${req.requestId}`, createdBy: req.user.id,
-      });
-    }
     res.status(result.success ? 200 : 422).json(result);
   } catch (error) {
     res.status(error.statusCode || 400).json({ error: error.message || 'Capture başarısız', code: error.code || null, requestId: req.requestId });

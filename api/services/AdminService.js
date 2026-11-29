@@ -39,7 +39,8 @@ class AdminService {
 
     const res = await this.pool.query(
       `SELECT u.id, u.username, u.email, u.role, u.credits, u.is_active,
-              u.created_at, u.updated_at,
+              u.created_at, u.last_login, u.last_seen_at,
+              (u.last_seen_at >= NOW() - INTERVAL '5 minutes') AS is_online,
               (SELECT COUNT(*)::int FROM live_cards_full      lcf WHERE lcf.user_id = u.id) AS live_cards_count,
               (SELECT COUNT(*)::int FROM card_enrollments     ce  WHERE ce.user_id  = u.id) AS enrollments_count,
               (SELECT COUNT(*)::int FROM merchant_transactions mt WHERE mt.user_id  = u.id) AS transactions_count

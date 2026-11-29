@@ -7,6 +7,10 @@ const BraintreeProvider = require('../providers/BraintreeProvider');
 const StripeProvider = require('../providers/StripeProvider');
 const MonerisProvider = require('../providers/MonerisProvider');
 const MyPosProvider = require('../providers/MyPosProvider');
+const GlobalPaymentsGeniusProvider = require('../providers/GlobalPaymentsGeniusProvider');
+const PayPalProvider = require('../providers/PayPalProvider');
+const PayPalNvpProvider = require('../providers/PayPalNvpProvider');
+const KurvProvider = require('../providers/KurvProvider');
 const ProviderHealth = require('./ProviderHealth');
 const { providerConfigEntries } = require('../utils/providerConfigEntries');
 
@@ -19,6 +23,10 @@ const PROVIDER_CLASSES = {
   stripe: StripeProvider,
   moneris: MonerisProvider,
   mypos: MyPosProvider,
+  'globalpayments-genius': GlobalPaymentsGeniusProvider,
+  paypal: PayPalProvider,
+  'paypal-nvp': PayPalNvpProvider,
+  kurv: KurvProvider,
 };
 
 class ProviderFactory {

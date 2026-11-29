@@ -1,6 +1,7 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import type { Card, FavList } from '../api';
 import { cardsApi, chargeApi } from '../api';
+import { useProviderOptions } from '../hooks/useProviderOptions';
 import { getApiBaseUrl } from '../stores/authStore';
 import ChargeModal from './ChargeModal';
 
@@ -28,14 +29,6 @@ function toMsg(v: any): string | null {
   }
   return String(v);
 }
-
-// ⭐ Provider meta — label, currency, merchantId
-const PROVIDER_OPTIONS = [
-  { key: '',                label: '🔄 Otomatik (Config sırası)' },
-  { key: 'clover3',         label: 'Clover · HamzaMedine (USD)' },
-  { key: 'SNSAUTO',         label: 'Clover · S&S Auto express (CAD)' },
-  { key: 'authorize-hamza', label: 'Authorize.net · Hamza (USD)' },
-];
 
 
 // ⭐ Merchant + provider display
@@ -188,6 +181,14 @@ export default function CardDetailModal({
     (card.favLists || []).map((f) => f.id)
   );
 
+  const { providers: dynamicProviders } = useProviderOptions();
+  const PROVIDER_OPTIONS = [
+    { key: '', label: '🔄 Otomatik (Config sırası)' },
+    ...dynamicProviders
+      .filter((p) => p.modalOperations?.includes('preauth'))
+      .sort((a, b) => (a.operationPriorities?.preauth ?? a.priority ?? 100) - (b.operationPriorities?.preauth ?? b.priority ?? 100) || a.label.localeCompare(b.label))
+      .map((p) => ({ key: p.key, label: p.label })),
+  ];
   const [rechecking, setRechecking] = useState(false);
   const [recheckResult, setRecheckResult] = useState<any>(null);
 
@@ -203,6 +204,10 @@ export default function CardDetailModal({
   const [liveProvider, setLiveProvider] = useState<string>('');
   const [showCharge, setShowCharge] = useState(false);
 
+  useEffect(() => {
+    if (liveProvider && !PROVIDER_OPTIONS.some((provider) => provider.key === liveProvider)) setLiveProvider('');
+  }, [liveProvider, dynamicProviders]);
+  
   async function toggleFav(listId: number, checked: boolean) {
     try {
       const token = localStorage.getItem('token');
@@ -278,6 +283,13 @@ export default function CardDetailModal({
       alert('Geçerli bir tutar girin (min $1)');
       return;
     }
+    const selectedProvider = liveProvider || dynamicProviders
+      .filter((provider) => provider.enabled && provider.modalOperations?.includes('preauth'))
+      .sort((a, b) => (a.operationPriorities?.preauth ?? a.priority ?? 100) - (b.operationPriorities?.preauth ?? b.priority ?? 100) || a.label.localeCompare(b.label))[0]?.key;
+    if (!selectedProvider) {
+      setPreauthResult({ success: false, status: 'ERROR', reason: 'provider_unavailable', message: 'Aktif ve modalda desteklenen provider hesabı yok.' });
+      return;
+    }
 
     setPreauthing(true);
     setPreauthResult(null);
@@ -286,13 +298,14 @@ export default function CardDetailModal({
 
     try {
       const data = await cardsApi.balanceCheckById(card.id, amount, {
-        // ⭐ Boşsa undefined → backend config priority + failover
-        provider: liveProvider || undefined,
+        // Follow the current active, modal-compatible order for automatic selection.
+        provider: selectedProvider,
         operation: 'preauth',
         refundAmount: 0,
       });
       setPreauthResult(data);
-      if (data.success && data.txnId) setPreauthTxnId(data.txnId);
+      const txId = data.txnId ?? (data as any).chargeId ?? (data as any).transactionId;
+      if (data.success && txId) setPreauthTxnId(Number(txId) || null);
 
       if (data.success) {
         onCardUpdated?.({
@@ -696,7 +709,7 @@ export default function CardDetailModal({
                   🔒 Provizyon (Pre-Authorization)
                 </div>
                 <label className="block mb-1 text-[10px] font-semibold text-gray-400">
-                  Sağlayıcı seçin (Auto = config priority + failover)
+                  Sağlayıcı seçin (Otomatik = aktif ve uyumlu öncelik)
                 </label>
                 {/* ⭐ Yeni dropdown */}
                 <select

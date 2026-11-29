@@ -1,7 +1,7 @@
 // ============================================================
 // POPUP — Hızlı Live Check
 // ============================================================
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { getApiBaseUrl, useAuthStore } from '../stores/authStore';
 
 interface ResultData {
@@ -16,10 +16,10 @@ interface ResultData {
   error?: { message?: string } | null;
 }
 
-const PROVIDERS = [
-  { key: 'clover3', label: 'Clover' },
-  { key: 'authorize3', label: 'Authorize.net' },
-];
+// const PROVIDERS = [
+//   { key: 'clover3', label: 'Clover' },
+//   { key: 'authorize3', label: 'Authorize.net' },
+// ];
 
 export default function Popup() {
   const token = useAuthStore((s) => s.token);
@@ -33,7 +33,24 @@ export default function Popup() {
   const [operation, setOperation] = useState<'live_check' | 'preauth'>('live_check');
   const [loading, setLoading] = useState(false);
   const [result, setResult] = useState<ResultData | null>(null);
-
+const [providers, setProviders] = useState<{key:string;label:string}[]>([]);
+useEffect(() => {
+  if (!token) return;
+  let cancelled = false;
+  const refresh = () => {
+    if (document.visibilityState === 'hidden') return;
+    fetch(`${getApiBaseUrl(backendUrl)}/charge/providers`, {
+      headers: { Authorization: `Bearer ${token}`, 'Cache-Control': 'no-cache' },
+    })
+      .then((r) => r.ok ? r.json() : { providers: [] })
+      .then((d) => { if (!cancelled) setProviders(d.providers || []); })
+      .catch(() => {});
+  };
+  void refresh();
+  const timer = window.setInterval(refresh, 5000);
+  window.addEventListener('focus', refresh);
+  return () => { cancelled = true; window.clearInterval(timer); window.removeEventListener('focus', refresh); };
+}, [token, backendUrl]);
   async function submit() {
     if (!token) {
       alert('Önce giriş yapmalısın.');
@@ -105,7 +122,7 @@ export default function Popup() {
       )}
 
       {!token && (
-        <div className="p-3 mb-4 text-xs border rounded bg-yellow-900/20 border-yellow-600 text-yellow-400">
+        <div className="p-3 mb-4 text-xs text-yellow-400 border border-yellow-600 rounded bg-yellow-900/20">
           ⚠️ Giriş yapılmamış —{' '}
           <button onClick={openOptions} className="underline">
             Login ol
@@ -166,7 +183,7 @@ export default function Popup() {
           onChange={(e) => setProvider(e.target.value)}
           className="w-full px-3 py-2 text-xs border rounded bg-[#111] border-[#333]"
         >
-          {PROVIDERS.map((p) => (
+          {providers.map((p) => (
             <option key={p.key} value={p.key}>
               {p.label}
             </option>
@@ -177,7 +194,7 @@ export default function Popup() {
       <button
         onClick={submit}
         disabled={loading || !card || !token}
-        className="w-full py-3 text-sm font-bold text-white rounded bg-green-600 hover:bg-green-500 disabled:bg-gray-600"
+        className="w-full py-3 text-sm font-bold text-white bg-green-600 rounded hover:bg-green-500 disabled:bg-gray-600"
       >
         {loading ? '⏳ İşleniyor...' : '▶ Çalıştır'}
       </button>
@@ -190,7 +207,7 @@ export default function Popup() {
               : 'bg-red-900/20 border-red-600 text-red-400'
           }`}
         >
-          <div className="font-bold mb-1">
+          <div className="mb-1 font-bold">
             {result.success ? '✅ LIVE' : `❌ ${result.status}`}
             {result.provider && (
               <span className="ml-2 text-[10px] text-gray-500">

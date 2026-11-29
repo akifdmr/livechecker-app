@@ -1,15 +1,12 @@
 // ============================================================
-// services/CardChecker.js — v2
-// Kart Kontrol + Provizyon + Capture + Refund Servisi
-// Provider-aware (Clover / Moneris / Authorize) + Paralel bulk
+// services/CardChecker.js — v3.1
 //
-// ⭐ v2 değişiklikler:
-//  - _classifyError() → internal_error | provider_error | network_error |
-//    provider_timeout | provider_config_error
-//  - Internal error'da FAILOVER YOK (tüm providerlar aynı kod hatası verir)
-//  - preAuth() "reason: network_error" hardcoded bug'ı düzeltildi
-//  - enrichResult() ERROR_REASONS set'i ile statü belirleme
-//  - bulkProcess() internal_error'u error olarak sayıyor
+// ⭐ v3.1 değişiklikler (v3 → v3.1):
+//  - verifyWithProvider(): 4. argüman `options` eklendi ve provider.verify'e geçiriliyor
+//  - verifyWithProvider(): preAuthWithProvider benzeri options geçişi tutarlı
+//  - checkCard(): provider.verify çağrısına options geçiriliyor (fallbackToAuth korunur)
+//  - _classifyAndLog(): e.syscall / e.code loglanıyor (ENOSYS teşhisi)
+//  - DIAG: checkCard ve _getFallbacks hata noktalarında syscall logu
 // ============================================================
 const { maskPan } = require('../utils/mask');
 const config = require('../config');
@@ -21,10 +18,11 @@ const JS_ERROR_NAMES = new Set([
   'ReferenceError', 'TypeError', 'SyntaxError', 'RangeError', 'EvalError', 'URIError',
 ]);
 
-// Failover yapılmayacak sebepler — kod/config kökenli, tüm providerlarda aynı
+// Failover yapılmayacak sebepler — kod/config kökenli
 const NON_FAILOVER_REASONS = new Set([
   'internal_error',
   'all_providers_down',
+  'hosted_token_required',
 ]);
 
 // ERROR statüsü üretecek sebepler (DEAD değil)
@@ -33,6 +31,7 @@ const ERROR_REASONS = new Set([
   'provider_error',
   'provider_timeout',
   'provider_config_error',
+  'hosted_token_required',
   'invalid_response',
   'all_providers_down',
   'internal_error',
@@ -47,35 +46,33 @@ function classifyError(err) {
   const errName = String(e.name || 'Error');
   const errLower = errMsg.toLowerCase();
 
-  // 1) Network — fetch/socket seviyesi
+  // ⭐ DIAG: ENOSYS özel durumu — "Function not implemented"
+  if (e.code === 'ENOSYS' || /function not implemented/i.test(errMsg)) {
+    return 'internal_error'; // kod kökenli değil, ortam kökenli; failover etmez
+  }
+
   if (
-    /fetch failed|network\s*error|network_error|socket hang|premature close|aborted|ECONNRESET|ECONNREFUSED|ETIMEDOUT|ENOTFOUND|ENETUNREACH|EAI_AGAIN|ENOTFOUND/i.test(errMsg)
+    /fetch failed|network\s*error|network_error|socket hang|premature close|aborted|ECONNRESET|ECONNREFUSED|ETIMEDOUT|ENOTFOUND|ENETUNREACH|EAI_AGAIN/i.test(errMsg)
   ) {
     return 'network_error';
   }
 
-  // 2) Timeout
   if (/timeout|timed out|aborterror|request aborted/i.test(errMsg)) {
     return 'provider_timeout';
   }
 
-  // 3) Provider'lar tarafından fırlatılan PROVIDER_ERROR: prefix
   if (errMsg.startsWith('PROVIDER_ERROR:')) {
     if (/inv\s*term\s*id/i.test(errLower)) return 'provider_config_error';
     if (/missing.*(key|credential|config)|no\s+(key|credential)/i.test(errLower)) {
       return 'provider_config_error';
     }
-    // Authentication / rate limit / HTTP 5xx → failover edilebilir
     return 'provider_error';
   }
 
-  // 4) JS kod hataları — ReferenceError, TypeError, SyntaxError vs.
-  //    (network check yukarıda olduğu için TypeError: fetch failed buraya düşmez)
   if (JS_ERROR_NAMES.has(errName)) {
     return 'internal_error';
   }
 
-  // 5) Bilinmeyen — internal_error olarak sınıflandır (safer)
   return 'internal_error';
 }
 
@@ -93,15 +90,13 @@ class CardChecker {
 
     this.isDev = config.IS_DEV === true;
     this.appEnv = config.APP_ENV || 'development';
-    this.devPriority = config.DEV_PROVIDER_PRIORITY || ['clover3', 'moneris', 'authorize3'];
+    this.devPriority = config.DEV_PROVIDER_PRIORITY || ['clover3', 'mykanos'];
 
     this.monerisMode = config.MONERIS_MODE || 'verify';
     this.defaultPreAuthAmount = config.MONERIS_PREAUTH_AMOUNT || 1.0;
     this.preferMoneris = config.MONERIS_PRIORITY === true;
   }
 
-  // ============================================================
-  // ORTAM / YARDIMCILAR
   // ============================================================
   setEnvironment({ isDev, appEnv }) {
     this.isDev = isDev === true;
@@ -120,7 +115,6 @@ class CardChecker {
   }
 
   _getProxy(_manualProxyStr = null) {
-    // Processor requests always use the server's direct network connection.
     return { proxy: null, proxyStr: null };
   }
 
@@ -150,22 +144,36 @@ class CardChecker {
     }
   }
 
-  /**
-   * Yakalanan hatayı sınıflandır + 🚨 log (internal error ise).
-   * @returns {{ reason: string, isInternal: boolean, isNetwork: boolean }}
-   */
   _classifyAndLog(e, providerKey) {
     const reason = classifyError(e);
     const isInternal = reason === 'internal_error';
     const isNetwork = reason === 'network_error';
 
+    // ⭐ DIAG: ENOSYS / syscall detayı
+    if (e && (e.code === 'ENOSYS' || /function not implemented/i.test(String(e.message || '')))) {
+      console.error(
+        `[CHECK] 🚨 ENOSYS (Function not implemented) — ORTAM HATASI\n` +
+        `   provider: ${providerKey}\n` +
+        `   code: ${e.code || 'N/A'}\n` +
+        `   syscall: ${e.syscall || 'N/A'}\n` +
+        `   errno: ${e.errno || 'N/A'}\n` +
+        `   message: ${e.message || 'unknown'}\n` +
+        `   → Kod fix'i değil; konteyner/kernel/seccomp düzeltmesi gerekir.`
+      );
+    }
+
     if (isInternal) {
       const stackLine = (e?.stack || '').split('\n').slice(1, 4).join('\n   ');
+      const provider = this.providers[providerKey];
+      const caps = (provider && typeof provider.capabilities === 'function')
+        ? provider.capabilities()
+        : {};
       console.error(
-        `[CHECK] 🚨 INTERNAL_ERROR — this is a CODE BUG, not a provider issue\n` +
+        `[CHECK] 🚨 INTERNAL_ERROR — CODE BUG\n` +
         `   provider: ${providerKey}\n` +
         `   name: ${e?.name || 'Error'}\n` +
         `   message: ${e?.message || 'unknown'}\n` +
+        `   capabilities: ${JSON.stringify(caps)}\n` +
         `   stack:\n   ${stackLine}\n` +
         `   → Bu hata provider değiştirilerek düzelmez; kod fix gerekir.`
       );
@@ -175,14 +183,56 @@ class CardChecker {
   }
 
   // ============================================================
-  // YETENEK KONTROLÜ
+  // ⭐ v3: RAW-CARD VERIFY DESTEKLİYOR MU?
   // ============================================================
+  isRawCardVerifier(providerKey) {
+    const p = this.providers[providerKey];
+    if (!p) return false;
+    if (typeof p.verify !== 'function') return false;
+
+    if (providerKey === 'paypal' || providerKey === 'paypalDiamondNvp') return false;
+    if (providerKey === 'mypos') return false;
+
+    const className = p.constructor?.name || '';
+    if (/PayPal|MyPos/i.test(className)) return false;
+
+    if (typeof p.capabilities === 'function') {
+      try {
+        const caps = p.capabilities();
+        if (caps.rawCardVerification === false) return false;
+        if (caps.serverSideTokenization === false) return false;
+        if (caps.hostedTokenization === true && caps.rawCardVerification !== true) {
+          if (providerKey.startsWith('clover')) {
+            const envFlag = String(process.env.CLOVER_SERVER_SIDE_TOKENIZE || '').toLowerCase();
+            if (envFlag === 'false') return false;
+          }
+          if (providerKey.startsWith('authorize') && caps.rawCardVerification === true) {
+            return true;
+          }
+          if (!providerKey.startsWith('authorize')) return false;
+        }
+      } catch (e) {
+        console.warn(`[CardChecker] capabilities() hatası ${providerKey}: ${e.message}`);
+      }
+    }
+
+    return true;
+  }
+
   _supports(providerKey, method) {
     const p = this.providers[providerKey];
     if (!p) return false;
+
+    if (method === 'verify') {
+      return this.isRawCardVerifier(providerKey);
+    }
+
     if (typeof p[method] === 'function') return true;
     if (method === 'sale' && typeof p.purchase === 'function') return true;
     if (method === 'voidTransaction' && providerKey.startsWith('clover')) return false;
+    if (method === 'preauth' || method === 'preAuth') {
+      return typeof p.preAuth === 'function' || typeof p.preauth === 'function' || providerKey.startsWith('clover');
+    }
     return false;
   }
 
@@ -192,12 +242,12 @@ class CardChecker {
   }
 
   // ============================================================
-  // DEV PROVIDER SEÇİMİ — FALLBACK
+  // DEV PROVIDER SEÇİMİ
   // ============================================================
   selectDevProvider() {
     const devList = Array.isArray(this.devPriority) ? this.devPriority : [];
     for (const key of devList) {
-      if (this._isProviderUsable(key)) {
+      if (this._isProviderUsable(key) && this.isRawCardVerifier(key)) {
         console.log(`[CardChecker] Dev provider: ${key}`);
         return key;
       }
@@ -206,19 +256,21 @@ class CardChecker {
     const liveCfg = config.LIVE_CHECK || {};
     const liveList = Array.isArray(liveCfg.providerPriority) ? liveCfg.providerPriority : [];
     for (const key of liveList) {
-      if (this._isProviderUsable(key)) {
+      if (this._isProviderUsable(key) && this.isRawCardVerifier(key)) {
         console.log(`[CardChecker] Live provider (fallback): ${key}`);
         return key;
       }
     }
 
-    const anyKey = Object.keys(this.providers).find((k) => !!this.providers[k]);
+    const anyKey = Object.keys(this.providers).find(
+      (k) => !!this.providers[k] && this.isRawCardVerifier(k)
+    );
     if (anyKey) {
       console.warn(`[CardChecker] ⚠️ Tüm providerlar unhealthy — "${anyKey}" zorla seçildi`);
       return anyKey;
     }
 
-    console.error('[CardChecker] 🚨 Hiçbir provider yok');
+    console.error('[CardChecker] 🚨 Raw-card verify destekleyen provider yok');
     return null;
   }
 
@@ -226,6 +278,7 @@ class CardChecker {
   // LIVE CHECK (verify)
   // ============================================================
   async checkCard(card, options = {}) {
+    const fallbackToAuth = options.fallbackToAuth === true;
     const startTime = Date.now();
     const IS_DEV = this.isDev;
     const preferProvider = options.preferProvider || null;
@@ -234,10 +287,10 @@ class CardChecker {
     const resinAvailable = this._isProviderUsable('resin');
 
     const liveCfg = config.LIVE_CHECK || {};
-    const livePrimary = liveCfg.provider || 'moneris';
+    const livePrimary = liveCfg.provider || 'clover3';
     const livePriority = Array.isArray(liveCfg.providerPriority)
       ? liveCfg.providerPriority
-      : [livePrimary, 'clover3'];
+      : [livePrimary, 'clover3', 'mykanos'];
 
     let currentKey;
 
@@ -247,7 +300,9 @@ class CardChecker {
       currentKey = 'resin';
     } else {
       currentKey = livePriority.find(
-        (k) => this._isProviderUsable(k) && this._supports(k, 'verify')
+        (k) => this._isProviderUsable(k)
+          && this._supports(k, 'verify')
+          && this.isRawCardVerifier(k)
       );
 
       if (!currentKey) {
@@ -276,8 +331,24 @@ class CardChecker {
 
     const tried = new Set();
     let lastError = null;
-    let lastReason = null;       // ⭐ sınıflandırılmış sebep
-    let lastProviderKey = null;  // ⭐ hata veren provider
+    let lastReason = null;
+    let lastProviderKey = null;
+
+    const FAILOVER_ON_DECLINE = new Set([
+      'declined',
+      'do_not_honor',
+      'restricted_card',
+      'currency_mismatch',
+      'unknown_response',
+      'invalid_response',
+      'cvv_mismatch',
+      'avs_mismatch',
+      'avs_rejected',
+      'cvv_rejected',
+      'invalid_amount',
+      'zero_auth_unsupported',
+      'invalid_payment_method',
+    ]);
 
     while (currentKey && !tried.has(currentKey)) {
       tried.add(currentKey);
@@ -294,84 +365,57 @@ class CardChecker {
       const { proxy, proxyStr } = this._getProxy();
 
       try {
-  const result = await provider.verify(card, proxyStr);
-  this._recordOutcome({ providerKey: currentKey, health, proxy, t0, result });
+        // ⭐ FIX: options'ı (fallbackToAuth dahil) provider.verify'e geçir
+        const result = await provider.verify(card, proxyStr, { fallbackToAuth });
+        this._recordOutcome({ providerKey: currentKey, health, proxy, t0, result });
 
-  let voided = false;
-  const paymentId = result.raw?.id || result.raw?.paymentId || result.raw?.transId;
+        let voided = false;
+        const paymentId =
+          result.transactionId || result.raw?.id || result.raw?.paymentId || result.raw?.transId;
 
-  if (result.success && paymentId && typeof provider.voidTransaction === 'function') {
-    try {
-      const voidResult = await provider.voidTransaction(paymentId, proxyStr);
-      voided = voidResult.success;
-    } catch {}
-  }
+        if (result.success && paymentId && typeof provider.voidTransaction === 'function') {
+          try {
+            const voidResult = await provider.voidTransaction(paymentId, proxyStr);
+            voided = voidResult.success;
+          } catch {}
+        }
 
-  // ⭐ BAŞARILI → return
-  if (result.success) {
-    return {
-      ...result,
-      provider: provider.name,
-      providerKey: currentKey,
-      actionType: 'verify',
-      duration: Date.now() - startTime,
-      tried: [...tried],
-      proxy: proxy ? `${proxy.host}:${proxy.port}` : null,
-      voided,
-    };
-  }
+        if (result.success) {
+          return {
+            ...result,
+            provider: provider.name,
+            providerKey: currentKey,
+            actionType: 'verify',
+            duration: Date.now() - startTime,
+            tried: [...tried],
+            proxy: proxy ? `${proxy.host}:${proxy.port}` : null,
+            voided,
+          };
+        }
 
-  // ⭐ BAŞARISIZ — failover denenmeli mi?
-  // ⭐ BAŞARISIZ — failover denenmeli mi?
-  const FAILOVER_ON_DECLINE = new Set([
-    'declined',
-    'do_not_honor',
-    'restricted_card',
-    'currency_mismatch',
-    'unknown_response',
-    'invalid_response',
-    'cvv_mismatch',
-    'avs_mismatch',
-    'avs_rejected',
-    'cvv_rejected',
-    // ⭐ YENİ: $0 auth desteklenmeyen merchant
-    'invalid_amount',
-    'zero_auth_unsupported',
-    // ⭐ YENİ: provider config/auth hataları
-    'invalid_payment_method',
-    'token_failed',
-    'token_already_used',
-    'invalid_card_type',
-    'invalid_expiry',
-    'invalid_pan',
-  ]);
+        if (FAILOVER_ON_DECLINE.has(result.reason)) {
+          console.log(`[CHECK] ${currentKey} declined (${result.reason}) → failover deneniyor`);
+          lastError = result.message || result.reason;
+          lastReason = result.reason;
+          lastProviderKey = currentKey;
 
-  if (FAILOVER_ON_DECLINE.has(result.reason)) {
-    console.log(
-      `[CHECK] ${currentKey} declined (${result.reason}) → failover deneniyor`
-    );
-    lastError = result.message || result.reason;
-    lastReason = result.reason;
-    lastProviderKey = currentKey;
+          const fallbacks = this._getFallbacks([...tried], IS_DEV);
+          const nextKey = fallbacks.find((k) => !tried.has(k));
+          if (nextKey) { currentKey = nextKey; continue; }
+        }
 
-    const fallbacks = this._getFallbacks([...tried], IS_DEV);
-    const nextKey = fallbacks.find((k) => !tried.has(k));
-    if (nextKey) { currentKey = nextKey; continue; }
-  }
-
-  // Failover edilemeyen (definitive) decline — return
-  return {
-    ...result,
-    provider: provider.name,
-    providerKey: currentKey,
-    actionType: 'verify',
-    duration: Date.now() - startTime,
-    tried: [...tried],
-    proxy: proxy ? `${proxy.host}:${proxy.port}` : null,
-    voided,
-  };
+        return {
+          ...result,
+          provider: provider.name,
+          providerKey: currentKey,
+          actionType: 'verify',
+          duration: Date.now() - startTime,
+          tried: [...tried],
+          proxy: proxy ? `${proxy.host}:${proxy.port}` : null,
+          voided,
+        };
       } catch (e) {
-        const { reason, isInternal, isNetwork } = this._classifyAndLog(e, currentKey);
+        const { reason, isNetwork } = this._classifyAndLog(e, currentKey);
 
         this._recordOutcome({
           providerKey: currentKey, health, proxy, t0,
@@ -382,12 +426,10 @@ class CardChecker {
         lastReason = reason;
         lastProviderKey = currentKey;
 
-        // ⭐ Internal error → failover YOK (tüm providerlar aynı hatayı verir)
         if (NON_FAILOVER_REASONS.has(reason)) {
           break;
         }
 
-        // Provider/network/timeout hatalarında failover dene
         const fallbacks = this._getFallbacks([...tried], IS_DEV);
         const nextKey = fallbacks.find((k) => !tried.has(k));
         if (nextKey) { currentKey = nextKey; continue; }
@@ -395,11 +437,8 @@ class CardChecker {
       }
     }
 
-    // ⭐ Loop bitti — sınıflandırılmış reason varsa onu kullan
     const triedArr = [...tried];
     let finalReason;
-    let finalStatus = 'ERROR';
-
     if (triedArr.length === 0) {
       finalReason = 'all_providers_down';
     } else if (lastReason) {
@@ -411,13 +450,12 @@ class CardChecker {
     return {
       success: false,
       reason: finalReason,
-      status: finalStatus,
+      status: 'ERROR',
       provider: lastProviderKey ? this._providerName(lastProviderKey) : 'FAILED',
       providerKey: lastProviderKey || 'none',
       actionType: 'verify',
       error: lastError,
       message: lastError,
-      // ⭐ failover: sadece denendiği ve başarısız olduğu zaman true
       failover: !NON_FAILOVER_REASONS.has(finalReason) && triedArr.length > 1,
       internalError: finalReason === 'internal_error',
       duration: Date.now() - startTime,
@@ -502,7 +540,7 @@ class CardChecker {
           proxy: proxy ? `${proxy.host}:${proxy.port}` : null,
         };
       } catch (e) {
-        const { reason, isInternal, isNetwork } = this._classifyAndLog(e, currentKey);
+        const { reason, isNetwork } = this._classifyAndLog(e, currentKey);
 
         this._recordOutcome({
           providerKey: currentKey, health, proxy, t0,
@@ -513,9 +551,7 @@ class CardChecker {
         lastReason = reason;
         lastProviderKey = currentKey;
 
-        if (NON_FAILOVER_REASONS.has(reason)) {
-          break;
-        }
+        if (NON_FAILOVER_REASONS.has(reason)) break;
 
         const fallbacks = this._getFallbacks([...tried], IS_DEV);
         const nextKey = fallbacks.find((k) => !tried.has(k));
@@ -524,7 +560,6 @@ class CardChecker {
       }
     }
 
-    // ⭐ v2 fix: hardcoded 'network_error' yerine sınıflandırılmış reason
     const finalReason = lastReason || 'internal_error';
 
     return {
@@ -545,11 +580,11 @@ class CardChecker {
 
   async _cloverPreAuth(provider, card, amount, proxyStr) {
     const modifiedCard = { ...card, _amount: amount, _capture: false };
-    return await provider.verify(modifiedCard, proxyStr);
+    return await provider.verify(modifiedCard, proxyStr, { fallbackToAuth: false });
   }
 
   // ============================================================
-  // CAPTURE / REFUND (generic — providerKey zorunlu)
+  // CAPTURE / REFUND
   // ============================================================
   async capture(paymentId, amount, providerKey) {
     if (!paymentId) throw new Error('capture: paymentId gerekli');
@@ -636,7 +671,7 @@ class CardChecker {
   }
 
   // ============================================================
-  // COMPLETE / CANCEL (Moneris)
+  // COMPLETE / CANCEL
   // ============================================================
   async completePreAuth(paymentId, finalAmount, providerKey = 'moneris') {
     const provider = this.providers[providerKey];
@@ -684,26 +719,30 @@ class CardChecker {
   }
 
   // ============================================================
-  // FALLBACK / SEÇİM
+  // FALLBACK — sadece raw-card verify destekleyenler
   // ============================================================
   _getFallbacks(tried, isDev) {
+    const triedArr = Array.isArray(tried) ? tried : [];
+
     if (typeof this.loadBalancer.getFallbacks === 'function') {
-      const lbFallbacks = this.loadBalancer.getFallbacks(tried, isDev);
+      const lbFallbacks = this.loadBalancer.getFallbacks(triedArr, isDev);
       if (lbFallbacks.length > 0) {
-        return lbFallbacks.filter((k) => !tried.includes(k));
+        const filtered = lbFallbacks.filter(
+          (k) => !triedArr.includes(k) && this.isRawCardVerifier(k)
+        );
+        if (filtered.length > 0) return filtered;
       }
     }
 
     const liveCfg = config.LIVE_CHECK || {};
     const priority = Array.isArray(liveCfg.providerPriority) && liveCfg.providerPriority.length
       ? liveCfg.providerPriority
-      : (isDev
-          ? this.devPriority
-          : ['moneris', 'clover3', 'authorize3', 'resin', 'braintree']);
+      : (isDev ? this.devPriority : ['clover3', 'mykanos']);
 
     return priority.filter((key) => {
-      if (tried.includes(key)) return false;
+      if (triedArr.includes(key)) return false;
       if (isDev && key === 'braintree') return false;
+      if (!this.isRawCardVerifier(key)) return false;
       return this._isProviderUsable(key);
     });
   }
@@ -714,20 +753,19 @@ class CardChecker {
   getProviders() {
     return Object.keys(this.providers).map((key) => {
       const p = this.providers[key];
+      const caps = typeof p.capabilities === 'function' ? p.capabilities() : {};
       return {
         key,
         name: p.name,
         type: p.type || key,
-        supportsVerify: typeof p.verify === 'function',
-        supportsPreAuth:
-          typeof p.preAuth === 'function' ||
-          typeof p.preauth === 'function' ||
-          key.startsWith('clover'),
+        supportsVerify: this.isRawCardVerifier(key),
+        supportsPreAuth: this._supports(key, 'preauth'),
         supportsSale: typeof p.sale === 'function' || typeof p.purchase === 'function',
         supportsCapture: typeof p.capture === 'function',
         supportsRefund: typeof p.refund === 'function',
         supportsComplete: typeof p.complete === 'function',
         supportsVoid: typeof p.voidTransaction === 'function',
+        capabilities: caps,
       };
     });
   }
@@ -749,9 +787,6 @@ class CardChecker {
     return this.enrichResult(card, result, binData);
   }
 
-  // ============================================================
-  // ENRICH — v2: ERROR_REASONS set kullanılıyor
-  // ============================================================
   enrichResult(card, result, binData = {}) {
     const provider = this.providers[result.providerKey];
 
@@ -777,7 +812,6 @@ class CardChecker {
     if (result.avs !== undefined) checks.avsAddress = result.avs || checks.avsAddress;
     if (result.cvv !== undefined) checks.cvc = result.cvv || checks.cvc;
 
-    // ⭐ v2: ERROR_REASONS set + internalError flag
     let status;
     if (result.success) {
       status = 'LIVE';
@@ -828,7 +862,7 @@ class CardChecker {
       voided: result.voided || false,
       failover: result.failover === true,
       unknown: result.unknown === true,
-      internalError: result.internalError === true,   // ⭐ v2
+      internalError: result.internalError === true,
       raw: result.raw,
       providerCode: result.providerCode || null,
       message: result.message || result.error || null,
@@ -837,9 +871,10 @@ class CardChecker {
   }
 
   // ============================================================
-  // PROVIDER'A ZORLANMIŞ VERIFY
+  // PROVIDER'A ZORLANMIŞ METOTLAR
   // ============================================================
-  async verifyWithProvider(card, providerKey, proxyStr = null) {
+  // ⭐ FIX: 4. argüman `options` eklendi, provider.verify'e geçiriliyor
+  async verifyWithProvider(card, providerKey, proxyStr = null, options = {}) {
     const provider = this.providers[providerKey];
     if (!provider) throw new Error(`Provider bulunamadı: ${providerKey}`);
     if (typeof provider.verify !== 'function') {
@@ -857,7 +892,8 @@ class CardChecker {
         probeCard._capture = false;
       }
 
-      const result = await provider.verify(probeCard, finalProxy);
+      // ⭐ FIX: options'ı 3. argüman olarak geçir (fallbackToAuth vs.)
+      const result = await provider.verify(probeCard, finalProxy, options);
       this._recordOutcome({ providerKey, health, proxy, t0, result });
 
       return {
@@ -876,14 +912,10 @@ class CardChecker {
         providerKey, health, proxy, t0, error: e.message,
         isNetwork: reason === 'network_error' || reason === 'provider_timeout',
       });
-      // Not throw — callers expect success:false
       throw e;
     }
   }
 
-  // ============================================================
-  // PROVIDER'A ZORLANMIŞ PREAUTH
-  // ============================================================
   async preAuthWithProvider(card, amount, providerKey, proxyStr = null) {
     if (!amount || amount <= 0) throw new Error('preAuthWithProvider: amount > 0 olmalı');
     const provider = this.providers[providerKey];
@@ -926,9 +958,6 @@ class CardChecker {
     }
   }
 
-  // ============================================================
-  // PROVIDER'A ZORLANMIŞ SALE
-  // ============================================================
   async saleWithProvider(card, amount, providerKey, proxyStr = null) {
     if (!amount || amount <= 0) throw new Error('saleWithProvider: amount > 0 olmalı');
     const provider = this.providers[providerKey];
@@ -977,9 +1006,6 @@ class CardChecker {
     return this.saleWithProvider(card, amount, key, proxyStr);
   }
 
-  // ============================================================
-  // PROVIDER'A ZORLANMIŞ CAPTURE
-  // ============================================================
   async captureWithProvider(paymentId, amount, providerKey, proxyStr = null) {
     if (!paymentId) throw new Error('captureWithProvider: paymentId gerekli');
     if (!amount || amount <= 0) throw new Error('captureWithProvider: amount > 0 olmalı');
@@ -1018,9 +1044,6 @@ class CardChecker {
     }
   }
 
-  // ============================================================
-  // PROVIDER'A ZORLANMIŞ REFUND
-  // ============================================================
   async refundWithProvider(paymentId, amount, providerKey, proxyStr = null) {
     if (!paymentId) throw new Error('refundWithProvider: paymentId gerekli');
     if (!amount || amount <= 0) throw new Error('refundWithProvider: amount > 0 olmalı');
@@ -1059,9 +1082,6 @@ class CardChecker {
     }
   }
 
-  // ============================================================
-  // PROVIDER'A ZORLANMIŞ VOID
-  // ============================================================
   async voidWithProvider(paymentId, providerKey, proxyStr = null, fallbackAmount = null) {
     if (!paymentId) throw new Error('voidWithProvider: paymentId gerekli');
 
@@ -1133,7 +1153,7 @@ class CardChecker {
   }
 
   // ============================================================
-  // PROVIDER-AWARE LIFECYCLE
+  // LIFECYCLE
   // ============================================================
   async runLifecycle(card, opts = {}) {
     const {
@@ -1224,11 +1244,8 @@ class CardChecker {
       try {
         const cap = await this.captureWithProvider(txnId, authAmount, provider, proxyStr);
         log.steps.push({
-          step: 'capture',
-          ok: cap.success,
-          reason: cap.reason,
-          paymentId: txnId,
-          amount: authAmount,
+          step: 'capture', ok: cap.success, reason: cap.reason,
+          paymentId: txnId, amount: authAmount,
         });
         if (!cap.success) {
           log.finalReason = cap.reason;
@@ -1247,11 +1264,8 @@ class CardChecker {
       try {
         const r = await this.refundWithProvider(txnId, refundAmount, provider, proxyStr);
         log.steps.push({
-          step: 'refund',
-          ok: r.success,
-          reason: r.reason,
-          amount: refundAmount,
-          paymentId: txnId,
+          step: 'refund', ok: r.success, reason: r.reason,
+          amount: refundAmount, paymentId: txnId,
         });
       } catch (e) {
         log.steps.push({ step: 'refund', ok: false, error: e.message, reason: classifyError(e) });
@@ -1262,11 +1276,8 @@ class CardChecker {
       try {
         const v = await this.voidWithProvider(txnId, provider, proxyStr, authAmount);
         log.steps.push({
-          step: 'void',
-          ok: v.success,
-          reason: v.reason,
-          method: v.method,
-          paymentId: txnId,
+          step: 'void', ok: v.success, reason: v.reason,
+          method: v.method, paymentId: txnId,
         });
       } catch (e) {
         log.steps.push({ step: 'void', ok: false, error: e.message, reason: classifyError(e) });
@@ -1280,17 +1291,12 @@ class CardChecker {
   }
 
   // ============================================================
-  // PARALEL TOPLU İŞLEM
+  // BULK PROCESS
   // ============================================================
   async bulkProcess(cards, operation, opts = {}) {
     const {
-      concurrency = 5,
-      provider = null,
-      amount = 1.00,
-      refundAmount = 0.30,
-      doCapture = false,
-      onProgress = null,
-      abortSignal = null,
+      concurrency = 5, provider = null, amount = 1.00, refundAmount = 0.30,
+      doCapture = false, onProgress = null, abortSignal = null,
     } = opts;
 
     const queue = [...cards];
@@ -1312,50 +1318,32 @@ class CardChecker {
 
       try {
         let r;
-
         switch (operation) {
           case 'verify':
-            r = provider
-              ? await this.verifyWithProvider(card, provider)
-              : await this.checkCard(card);
+            r = provider ? await this.verifyWithProvider(card, provider) : await this.checkCard(card);
             break;
-
           case 'preauth':
-            r = provider
-              ? await this.preAuthWithProvider(card, amount, provider)
-              : await this.preAuth(card, amount);
+            r = provider ? await this.preAuthWithProvider(card, amount, provider) : await this.preAuth(card, amount);
             break;
-
           case 'sale':
-            r = provider
-              ? await this.saleWithProvider(card, amount, provider)
-              : await this.sale(card, amount);
+            r = provider ? await this.saleWithProvider(card, amount, provider) : await this.sale(card, amount);
             break;
-
           case 'lifecycle':
             if (!provider) throw new Error('lifecycle için provider zorunlu');
-            r = await this.runLifecycle(card, {
-              provider, authAmount: amount, refundAmount, doCapture,
-            });
+            r = await this.runLifecycle(card, { provider, authAmount: amount, refundAmount, doCapture });
             break;
-
           default:
             throw new Error(`Bilinmeyen operation: ${operation}`);
         }
 
         results[idx] = r;
-
-        // ⭐ v2: internal_error ayrı sayaç
         const reasonOf = r?.finalReason || r?.reason;
         if (r.internalError === true || reasonOf === 'internal_error') {
           summary.internalErrors++;
           summary.errors++;
         } else if (r.success === true || r.status === 'LIVE') {
           summary.live++;
-        } else if (
-          r.status === 'ERROR' ||
-          ERROR_REASONS.has(reasonOf)
-        ) {
+        } else if (r.status === 'ERROR' || ERROR_REASONS.has(reasonOf)) {
           summary.errors++;
         } else {
           summary.dead++;
@@ -1368,7 +1356,11 @@ class CardChecker {
       } finally {
         done++;
         if (onProgress) {
-          try { onProgress(done, cards.length, results[idx]); } catch {}
+          try { onProgress(done, cards.length, results[idx]); } 
+          catch 
+          (e) {
+            console.error('[bulkProcess] onProgress callback error:', e.message)
+          }
         }
       }
     };

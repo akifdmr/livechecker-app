@@ -1,6 +1,9 @@
 import { api } from './client';
-import { normalizeBalance } from './normalize';
 import type { Card, ChargeOperation } from './types';
+
+const hostedOnly = () => {
+  throw new Error('Ham kart verisiyle işlem kapalı. Hosted/tokenized POS akışını kullanın.');
+};
 
 export const cardsApi = {
   filterOptions: async () => {
@@ -23,66 +26,48 @@ export const cardsApi = {
     return data;
   },
 
-  verify: async (card: string) => {
-    const { data } = await api.post('/verify', { card });
+  verify: async (_card: string): Promise<any> => hostedOnly(),
+  // web/src/api/cards.ts — cardsApi objesine ekle
+
+delete: async (id: number): Promise<{ success: boolean; deletedId: number }> => {
+  try {
+    const { data } = await api.delete(`/live-cards/${id}`);
     return data;
-  },
+  } catch (e: any) {
+    throw e;
+  }
+},
 
   balanceCheck: async (
-    card: string,
-    amount: number,
+    _card: string,
+    _amount: number,
     opts?: {
       provider?: string;
       refundAmount?: number;
       operation?: ChargeOperation;
     }
-  ) => {
-    const { data } = await api.post('/balance-check', {
-      card,
-      amount,
-      provider: opts?.provider,
-      refundAmount: opts?.refundAmount,
-      operation: opts?.operation || 'preauth',
-    });
-    return normalizeBalance(data);
+  ): Promise<any> => {
+    void opts;
+    return hostedOnly();
   },
 
   balanceCheckById: async (
-    id: number,
-    amount: number,
+    _id: number,
+    _amount: number,
     opts?: {
       provider?: string;
       refundAmount?: number;
       operation?: ChargeOperation;
     }
-  ) => {
-    const { data } = await api.post(`/live-cards/${id}/balance-check`, {
-      amount,
-      provider: opts?.provider,
-      refundAmount: opts?.refundAmount,
-      operation: opts?.operation || 'preauth',
-    });
-    return normalizeBalance(data);
+  ): Promise<any> => {
+    void opts;
+    return hostedOnly();
   },
 
-  recheck: async (id: number, opts: { bulkMode?: boolean } = {}) => {
-    try {
-      const { data } = await api.post(`/live-cards/${id}/recheck`, {
-        bulkMode: opts.bulkMode === true,
-      });
-      return data;
-    } catch (e: any) {
-      // 429 cooldown → throw yapma, özel obje döndür
-      if (e?.response?.status === 429) {
-        return {
-          success: false,
-          status: 'ERROR',
-          reason: 'recheck_cooldown',
-          reasonShort: 'Cooldown',
-          reasonLong: e?.response?.data?.reasonLong || 'Cooldown aktif',
-        };
-      }
-      throw e;
-    }
-  },
+recheck: async (
+  _id: number,
+  _opts: { bulkMode?: boolean; force?: boolean,  fallbackToAuth?: boolean } = {}
+): Promise<any> => {
+  return hostedOnly();
+}
 };

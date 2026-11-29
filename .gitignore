@@ -19,6 +19,9 @@ out/
 *.env.local
 *.env.production
 *.env.development
+api/data/settings.json
+api/data/PAYPAL*cert_key_pem.txt
+api/data/POYNT_SECRET.txt
 certs/
 secrets/
 proxies.txt
@@ -28,6 +31,15 @@ proxy*.txt
 *.crt
 *.p12
 credentials*.json
+
+# Local datasets, user images, and generated output never go to source control.
+/api/datas/**
+/api/data/*
+!/api/data/routing_banks.csv
+/api/public/card-images/**
+/datas/**
+/output.txt
+/cikarilan_veriler.txt
 
 # Temp
 *.bak
@@ -61,3 +73,4 @@ __pycache__/
 # Büyük veri (27MB — isteğe bağlı, aşağıda açıklama)
 # api/binlist.csvapi/seed-api-keys.js
 api/seed-api-keys.js
+datas/cards3.txt

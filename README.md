@@ -34,4 +34,6 @@ Nginx serves the React application and proxies `/api/*` to the API container. Th
 For Render, configure `DB_INTERNAL_URL` in the API service environment. The `Dockerfile.api` image defaults `DB_CONNECTION_MODE=internal`; local Node development uses the public `DB_EXTERNAL_URL` instead. These URLs point to the same Render Postgres instance; local external connections require TLS and may require the database IP allowlist to include the developer's network.
 
 Before production, replace the development database/passwords and rotate any credentials that were previously exposed in local `.env` files.
+
+See [RENDER_DEPLOY.md](RENDER_DEPLOY.md) for the Render Blueprint, required secrets, provider configuration, and sandbox verification steps.
 # manager

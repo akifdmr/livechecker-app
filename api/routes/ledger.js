@@ -31,7 +31,7 @@ router.get('/ledger', authMiddleware, async (req, res) => {
     params.push(limit, offset);
     const result = await db.pool.query(
       `SELECT id, user_id, amount, balance_after, entry_type, reference_type,
-              reference_id, created_at
+              reference_id, note, created_at
        FROM credit_ledger WHERE ${where.join(' AND ')}
        ORDER BY created_at DESC, id DESC LIMIT $${params.length - 1} OFFSET $${params.length}`,
       params

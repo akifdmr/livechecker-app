@@ -1,16 +1,18 @@
 import {
-    Activity,
-    BarChart3,
-    CreditCard,
-    Database,
-    FileText,
-    LayoutDashboard,
-    MessageSquare,
-    Search,
-    Settings, Shield,
-    Terminal,
-    Users, Wallet,
+  Activity,
+  BarChart3,
+  CreditCard,
+  Database,
+  FileText,
+  LayoutDashboard,
+  MessageSquare,
+  Search,
+  Settings, Shield,
+  Terminal,
+  Users, Wallet,
+  XCircle, // ⭐ YENİ — DEAD için
 } from 'lucide-react';
+
 
 export const NAV_GROUPS = [
   {
@@ -20,7 +22,8 @@ export const NAV_GROUPS = [
     defaultOpen: true,
     items: [
       { label: 'Dashboard',       path: '/dashboard',       icon: BarChart3 },
-      { label: 'Live Kartlar',    path: '/live-cards',      icon: CreditCard },
+      { label: 'Live Kartlar',    path: '/cards',           icon: CreditCard },   // ⭐ düzeltildi
+      { label: 'Ölü Kartlar',     path: '/cards/dead',      icon: XCircle },      // ⭐ YENİ
       { label: 'Kart Kontrol',    path: '/check',           icon: Activity },
     ],
   },

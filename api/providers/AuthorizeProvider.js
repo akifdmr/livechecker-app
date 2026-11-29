@@ -4,6 +4,78 @@
 const BaseProvider = require('../core/BaseProvider');
 
 class AuthorizeProvider extends BaseProvider {
+  // Merchant routes accept only the short-lived opaqueData nonce returned by
+  // Authorize.Net Accept/Accept Hosted. The legacy CardChecker methods below
+  // are not used by the tokenized POS routes.
+  async sale(paymentMethod, amount, proxyStr = null, extra = {}) {
+    return this._tokenizedTransaction(paymentMethod, amount, 'authCaptureTransaction', proxyStr, extra);
+  }
+
+  async preAuth(paymentMethod, amount, proxyStr = null, extra = {}) {
+    return this._tokenizedTransaction(paymentMethod, amount, 'authOnlyTransaction', proxyStr, extra);
+  }
+
+  async testAuthentication() {
+    const config = this.config || {};
+    if (!config.apiLoginId || !config.transactionKey || !config.endpoint) {
+      throw Object.assign(new Error('Authorize.Net kimlik bilgileri yapılandırılmamış'), { statusCode: 503, code: 'AUTHORIZE_NOT_CONFIGURED' });
+    }
+    const data = await this._request({
+      authenticateTestRequest: {
+        merchantAuthentication: { name: config.apiLoginId, transactionKey: config.transactionKey },
+      },
+    }, null, 'credential test');
+    const firstMessage = data.messages?.message?.[0] || {};
+    const success = data.messages?.resultCode === 'Ok';
+    return {
+      success,
+      provider: this.key,
+      environment: config.environment || 'production',
+      code: String(firstMessage.code || (success ? 'OK' : 'AUTHENTICATION_FAILED')).slice(0, 20),
+    };
+  }
+
+  async _tokenizedTransaction(paymentMethod, amount, transactionType, proxyStr, extra = {}) {
+    const opaqueData = typeof paymentMethod === 'object' && paymentMethod ? paymentMethod : extra.opaqueData;
+    if (!opaqueData || opaqueData.dataDescriptor !== 'COMMON.ACCEPT.INAPP.PAYMENT' ||
+        typeof opaqueData.dataValue !== 'string' || !opaqueData.dataValue.trim()) {
+      return { success: false, reason: 'invalid_payment_method', message: 'Authorize.Net Accept opaqueData token gerekli.' };
+    }
+    const value = Number(amount);
+    if (!Number.isFinite(value) || value <= 0) {
+      return { success: false, reason: 'invalid_amount', message: 'Tutar pozitif olmalı.' };
+    }
+    const config = this.config || {};
+    if (!config.apiLoginId || !config.transactionKey || !config.endpoint) {
+      throw Object.assign(new Error('Authorize.Net kimlik bilgileri yapılandırılmamış'), { statusCode: 503, code: 'AUTHORIZE_NOT_CONFIGURED' });
+    }
+    const payload = {
+      createTransactionRequest: {
+        merchantAuthentication: { name: config.apiLoginId, transactionKey: config.transactionKey },
+        refId: String(extra.referenceId || `${this.key}-${Date.now()}`).slice(0, 20),
+        transactionRequest: {
+          transactionType,
+          amount: value.toFixed(2),
+          payment: { opaqueData: { dataDescriptor: opaqueData.dataDescriptor, dataValue: opaqueData.dataValue } },
+        },
+      },
+    };
+    const data = await this._request(payload, proxyStr, 'tokenized transaction');
+    const messages = data.messages || {};
+    const result = data.transactionResponse || {};
+    const responseCode = String(result.responseCode || '');
+    const firstMessage = messages.message?.[0] || result.messages?.[0] || {};
+    return {
+      success: responseCode === '1',
+      reason: responseCode === '1' ? 'approved' : 'declined',
+      providerCode: responseCode || firstMessage.code || null,
+      message: firstMessage.description || firstMessage.text || 'Authorize.Net işlem sonucu',
+      transactionId: result.transId || null,
+      authCode: result.authCode || null,
+      raw: { resultCode: messages.resultCode || null, responseCode: responseCode || null },
+    };
+  }
+
   // ============================================================
   // HELPER: ORTAK REQUEST
   // ============================================================
@@ -12,19 +84,28 @@ class AuthorizeProvider extends BaseProvider {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(15000),
     });
 
     const rawText = await response.text();
     if (!rawText || rawText.trim() === '') {
-      throw new Error(`PROVIDER_ERROR: Boş yanıt ${ctx ? `(${ctx})` : ''}`);
+      throw Object.assign(new Error('Authorize.Net boş yanıt döndürdü'), { code: 'AUTHORIZE_EMPTY_RESPONSE', statusCode: 502 });
     }
     const cleanText = rawText.replace(/^\uFEFF/, '').trim();
     try {
-      return JSON.parse(cleanText);
-    } catch (e) {
-      throw new Error(
-        `PROVIDER_ERROR: JSON parse ${ctx ? `(${ctx})` : ''} - ${cleanText.substring(0, 200)}`
-      );
+      const data = JSON.parse(cleanText);
+      if (!response.ok) {
+        throw Object.assign(new Error('Authorize.Net API isteği başarısız oldu'), {
+          code: `AUTHORIZE_HTTP_${response.status}`,
+          statusCode: response.status >= 500 ? 502 : response.status,
+        });
+      }
+      return data;
+    } catch (error) {
+      if (error.code?.startsWith('AUTHORIZE_HTTP_')) throw error;
+      throw Object.assign(new Error('Authorize.Net geçersiz yanıt döndürdü'), {
+        code: 'AUTHORIZE_INVALID_RESPONSE', statusCode: 502,
+      });
     }
   }
 
@@ -43,6 +124,12 @@ class AuthorizeProvider extends BaseProvider {
   // PREAUTH — Belirli tutar için auth-only
   // ============================================================
   async preauth(card, amount, proxyStr = null) {
+    if (card?.dataDescriptor === 'COMMON.ACCEPT.INAPP.PAYMENT') {
+      return this.preAuth(card, amount, proxyStr);
+    }
+    return { success: false, reason: 'hosted_token_required', message: 'Authorize.Net Accept opaqueData token gerekli.' };
+    /* Legacy raw-card implementation retained below for source compatibility;
+       it is unreachable so card data cannot be sent to the provider. */
     const { config } = this;
 
     const payload = {
@@ -76,11 +163,6 @@ class AuthorizeProvider extends BaseProvider {
         },
       },
     };
-
-    console.log(`[AUTH-${this.key}] ▶ preauth:`, {
-      pan: card.pan.slice(0, 6) + '****' + card.pan.slice(-4),
-      amount,
-    });
 
     try {
       const data = await this._request(payload, proxyStr, 'preauth');
@@ -180,6 +262,8 @@ class AuthorizeProvider extends BaseProvider {
   // VERIFY — $0 doğrulama (Live Check)
   // ============================================================
   async verify(card, proxyStr = null) {
+    return { success: false, reason: 'hosted_token_required', message: 'Authorize.Net hosted/tokenized payment data gerekli.' };
+    /* Legacy raw-card verification is intentionally unreachable. */
     const { config } = this;
 
     const payload = {
@@ -213,10 +297,6 @@ class AuthorizeProvider extends BaseProvider {
         },
       },
     };
-
-    console.log(`[AUTH-${this.key}] ▶ verify:`, {
-      pan: card.pan.slice(0, 6) + '****' + card.pan.slice(-4),
-    });
 
     try {
       const data = await this._request(payload, proxyStr, 'verify');
@@ -690,6 +770,20 @@ class AuthorizeProvider extends BaseProvider {
         transactionId: null,
       };
     }
+  }
+
+  capabilities() {
+    return {
+      sale: true,
+      preAuthorization: true,
+      capture: true,
+      refund: true,
+      void: true,
+      tokenizedPayment: false,
+      hostedTokenization: true,
+      requiresClientSideTokenization: true,
+      rawCardVerification: false,
+    };
   }
 }
 
